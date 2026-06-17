@@ -20,7 +20,7 @@ public:
 
   // validation
 
-  virtual std::optional<int> validate_result(int, DFAString) const;
+  virtual int validate_result(int, DFAString) const;
 };
 
 #endif
