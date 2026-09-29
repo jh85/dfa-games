@@ -111,10 +111,15 @@ VectorBitSetIndex::VectorBitSetIndex(const VectorBitSet& vector_in)
   auto mm = _vector._memory_map;
 
   (*_index)[0] = 0;
-  for(int i = 1; i <= mm->size(); ++i)
+  for(size_t i = 1; i <= mm->size(); ++i)
     {
       (*_index)[i] = (*_index)[i - 1] + std::popcount((*mm)[i - 1]);
     }
+}
+
+VectorBitSetIndex::~VectorBitSetIndex()
+{
+  delete _index;
 }
 
 size_t VectorBitSetIndex::rank(size_t index) const
@@ -194,4 +199,3 @@ bool VectorBitSetIterator::operator<(const VectorBitSetIterator& right_in) const
       return false;
     }
 }
-

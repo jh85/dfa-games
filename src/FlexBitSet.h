@@ -53,6 +53,9 @@ private:
 public:
 
   FlexBitSetIndex(const FlexBitSet&);
+  FlexBitSetIndex(const FlexBitSetIndex&) = delete;
+  FlexBitSetIndex& operator=(const FlexBitSetIndex&) = delete;
+  ~FlexBitSetIndex();
 
   size_t rank(size_t) const;
 };

@@ -44,6 +44,21 @@ std::string create_directory(std::string directory)
 
 void remove_directory(std::string directory)
 {
+  // If the path is a symlink (e.g. an offloaded dfas_by_hash entry pointing
+  // into /mnt/dfa-cold), replace the symlink itself.  Do NOT opendir through
+  // it: the old behavior unlinked every file inside the remote directory and
+  // then failed rmdir (ENOTDIR), destroying offloaded content (2026-09-22).
+  struct stat st;
+  if(lstat(directory.c_str(), &st) == 0 && S_ISLNK(st.st_mode))
+    {
+      if(unlink(directory.c_str()))
+	{
+	  perror("DFA save unlink symlink");
+	  throw std::runtime_error("DFA save unlink symlink failed");
+	}
+      return;
+    }
+
   DIR *dir = opendir(directory.c_str());
   if(dir)
     {

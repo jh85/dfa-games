@@ -4,17 +4,25 @@ CXX=g++
 
 CXXFLAGS_SHARED=-Wall -Warith-conversion -Wconversion -Wextra -Werror -Wno-c++11-extensions --pedantic -std=c++20 -g
 LDFLAGS_SHARED=-L/usr/local/opt/openssl/lib -lcrypto
+SERIAL ?= 0
 
 ifeq ($(CXX), g++)
 # enable parallel execution when using g++ since available in libstdc++
 CXXFLAGS=$(CXXFLAGS_SHARED) -I/usr/local/include -Wno-sign-compare
-LDFLAGS=$(LDFLAGS_SHARED) -L/usr/local/lib -ltbb
+LDFLAGS=$(LDFLAGS_SHARED) -L/usr/local/lib
+ifeq ($(SERIAL),1)
+CXXFLAGS += -DDFA_GAMES_SERIAL
+else
+THREADS ?= 4
+CXXFLAGS += -DDFA_GAMES_THREADS=$(THREADS)
+LDFLAGS += -ltbb
+endif
 else
 CXXFLAGS=$(CXXFLAGS_SHARED)
 LDFLAGS=$(LDFLAGS_SHARED)
 endif
 
-TARGETS=build_backward build_chess_database build_forward build_forward_backward divide generate_moves move_graph_stats print random random_uci restart_difference restart_union solve_backward stats stats_backward stats_forward stats_forward_backward test_bitset test_breakthrough_game test_change_dfa test_chess_game test_dfa test_get_intersection test_get_union test_get_union_vector test_normal_nim_game test_perft test_perft_u test_reachable test_solved test_tictactoe_game validate_backward validate_dfa validate_forward validate_forward_backward validate_terminal
+TARGETS=build_backward build_chess_database build_forward build_forward_backward build_wdl_tablebase divide generate_moves move_graph_stats print query_wdl_tablebase random random_uci restart_difference restart_union solve_backward stats stats_backward stats_forward stats_forward_backward test_bitset test_breakthrough_game test_change_dfa test_chess_game test_dfa test_get_intersection test_get_union test_get_union_vector test_normal_nim_game test_perft test_perft_u test_reachable test_solved test_tictactoe_game validate_backward validate_dfa validate_forward validate_forward_backward validate_terminal validate_wdl_tablebase_dense state_size
 
 all : $(TARGETS)
 
@@ -62,6 +70,9 @@ build_forward : build_forward.o test_utils.o dfagames.a
 build_forward_backward : build_forward_backward.o test_utils.o dfagames.a
 	$(CXX) -o $@ $^ $(LDFLAGS)
 
+build_wdl_tablebase : build_wdl_tablebase.o test_utils.o dfagames.a
+	$(CXX) -o $@ $^ $(LDFLAGS)
+
 divide : divide.o dfagames.a
 	$(CXX) -o $@ $^
 
@@ -72,6 +83,9 @@ move_graph_stats : move_graph_stats.o test_utils.o dfagames.a
 	$(CXX) -o $@ $^ $(LDFLAGS)
 
 print: print.o test_utils.o dfagames.a
+	$(CXX) -o $@ $^ $(LDFLAGS)
+
+query_wdl_tablebase : query_wdl_tablebase.o test_utils.o dfagames.a
 	$(CXX) -o $@ $^ $(LDFLAGS)
 
 prototype: prototype.o dfagames.a
@@ -90,6 +104,9 @@ restart_union : restart_union.o test_utils.o dfagames.a
 	$(CXX) -o $@ $^ $(LDFLAGS)
 
 solve_backward : solve_backward.o test_utils.o dfagames.a
+	$(CXX) -o $@ $^ $(LDFLAGS)
+
+state_size : state_size.o test_utils.o dfagames.a
 	$(CXX) -o $@ $^ $(LDFLAGS)
 
 stats : stats.o test_utils.o dfagames.a
@@ -170,7 +187,10 @@ validate_forward_backward : validate_forward_backward.o test_utils.o validate_ut
 validate_terminal : validate_terminal.o test_utils.o validate_utils.o dfagames.a
 	$(CXX) -o $@ $^ $(LDFLAGS)
 
-dfagames.a : AcceptDFA.o AmazonsGame.o BetweenMasks.o BinaryDFA.o BinaryFunction.o BinaryRestartDFA.o Board.o BreakthroughGame.o ChangeDFA.o ChessGame.o CompactBitSet.o CountCharacterDFA.o CountDFA.o CountManager.o DFA.o DFAUtil.o DNFBuilder.o DedupedDFA.o DifferenceDFA.o DifferenceRestartDFA.o FixedDFA.o Flashsort.o FlexBitSet.o Game.o GameUtil.o IntersectionDFA.o InverseDFA.o MemoryMap.o MoveGraph.o MoveSet.o NormalNimGame.o NormalPlayGame.o OrderedBitSet.o OthelloGame.o Profile.o RejectDFA.o StringDFA.o TicTacToeGame.o UnionDFA.o UnionRestartDFA.o UnorderedBitSet.o VectorBitSet.o utils.o
+validate_wdl_tablebase_dense : validate_wdl_tablebase_dense.o DenseBreakthroughTable.o test_utils.o dfagames.a
+	$(CXX) -o $@ $^ $(LDFLAGS)
+
+dfagames.a : AcceptDFA.o AmazonsGame.o BetweenMasks.o BinaryDFA.o BinaryFunction.o BinaryRestartDFA.o Board.o BreakthroughGame.o ChangeDFA.o ChessGame.o CompactBitSet.o CountCharacterDFA.o CountDFA.o CountManager.o DFA.o DFAUtil.o DNFBuilder.o DedupedDFA.o DifferenceDFA.o DifferenceRestartDFA.o FixedDFA.o Flashsort.o FlexBitSet.o Game.o GameUtil.o IntersectionDFA.o InverseDFA.o MemoryMap.o MoveGraph.o MoveSet.o NormalNimGame.o NormalPlayGame.o OrderedBitSet.o OthelloGame.o Profile.o RejectDFA.o StringDFA.o TicTacToeGame.o UnionDFA.o UnionRestartDFA.o UnorderedBitSet.o VectorBitSet.o WDLTablebase.o utils.o
 	$(AR) rcs $@ $^
 
 ############################################################

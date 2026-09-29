@@ -51,6 +51,9 @@ private:
 public:
 
   VectorBitSetIndex(const VectorBitSet&);
+  VectorBitSetIndex(const VectorBitSetIndex&) = delete;
+  VectorBitSetIndex& operator=(const VectorBitSetIndex&) = delete;
+  ~VectorBitSetIndex();
 
   size_t rank(size_t) const;
 };

@@ -56,6 +56,9 @@ private:
 public:
 
   CompactBitSetIndex(const CompactBitSet&);
+  CompactBitSetIndex(const CompactBitSetIndex&) = delete;
+  CompactBitSetIndex& operator=(const CompactBitSetIndex&) = delete;
+  ~CompactBitSetIndex();
 
   size_t rank(size_t) const;
 };

@@ -208,6 +208,12 @@ FlexBitSetIndex::FlexBitSetIndex(const FlexBitSet& bitset_in)
     }
 }
 
+FlexBitSetIndex::~FlexBitSetIndex()
+{
+  delete _compact_index;
+  delete _map_index;
+}
+
 size_t FlexBitSetIndex::rank(unsigned long index_in) const
 {
   if(_compact_index)

@@ -6,7 +6,6 @@
 #include <bit>
 #include <cassert>
 #include <cstring>
-#include <execution>
 #include <iostream>
 #include <memory>
 #include <numeric>
@@ -16,6 +15,7 @@
 #include <ranges>
 #include <sstream>
 #include <string>
+#include <tbb/parallel_sort.h>
 #include <unistd.h>
 
 #include "Flashsort.h"
@@ -544,7 +544,12 @@ MemoryMap<dfa_state_t> BinaryDFA::build_quadratic_backward_layer(const DFA& left
 
   profile.tic("sort hash");
 
-  TRY_PARALLEL_2(std::sort, curr_transitions_hashed.begin(), curr_transitions_hashed.end());
+  // PSTL par_unseq std::sort retains ~13% of the range per call in anonymous
+  // memory (unbounded; malloc_trim does not release it). tbb::parallel_sort
+  // sorts in place with no range-sized temporary and constant RSS. Result is
+  // identical: comparator order is what matters, and within equal-hash groups
+  // the rank payloads are interchangeable downstream.
+  tbb::parallel_sort(curr_transitions_hashed.begin(), curr_transitions_hashed.end());
 
   profile.tic("sort hash check");
 
@@ -624,7 +629,7 @@ MemoryMap<dfa_state_t> BinaryDFA::build_quadratic_backward_layer(const DFA& left
     return dfa_state_t(0);
   };
 
-  TRY_PARALLEL_6(std::transform_inclusive_scan,
+  TRY_PARALLEL_MEM_6(std::transform_inclusive_scan,
                  curr_transitions_hashed.begin(),
                  curr_transitions_hashed.end(),
                  curr_pairs_permutation_to_output.begin(),
@@ -676,11 +681,17 @@ MemoryMap<dfa_state_t> BinaryDFA::build_quadratic_backward_layer(const DFA& left
             0);
   // sort so curr_pairs_permutation[curr_pairs_permutation_inverse[i]] = i
 
-  TRY_PARALLEL_3(std::sort,
-                 curr_pairs_permutation_inverse.begin(),
+  // PSTL par_unseq std::sort retains anonymous memory here (~0.6-1 GiB per
+  // call at these range sizes); see the "sort hash" fix above. tbb::parallel_sort
+  // is in-place and flat. The index tiebreak makes this a strict total order so
+  // the result is deterministic; positions whose permutation values tie map to
+  // the same output state and are interchangeable downstream, so the built DFA
+  // content is unchanged.
+  tbb::parallel_sort(curr_pairs_permutation_inverse.begin(),
                  curr_pairs_permutation_inverse.end(),
                  [&](dfa_state_t a, dfa_state_t b) {
-                   return curr_pairs_permutation[a] < curr_pairs_permutation[b];
+                   return (curr_pairs_permutation[a] < curr_pairs_permutation[b]) ||
+                          ((curr_pairs_permutation[a] == curr_pairs_permutation[b]) && (a < b));
                  });
 
   for(size_t i : {size_t(0), curr_layer_count - 1})
@@ -794,14 +805,17 @@ MemoryMap<dfa_state_pair_t> BinaryDFA::build_quadratic_forward_layer(const DFA& 
   //
   // using size_t for product calculations...
 
+  // they are used only for debugging output
+#if 0
   size_t next_left_size = left_in.get_layer_size(layer + 1);
   size_t next_right_size = right_in.get_layer_size(layer + 1);
+#endif
 
   profile.tic("transitions");
 
   MemoryMap<dfa_state_pair_t> curr_transition_pairs = build_quadratic_transition_pairs(left_in, right_in, layer);
 
-  std::cout << "pair count = " << curr_transition_pairs.size() << " (original)" << std::endl;
+  // std::cout << "pair count = " << curr_transition_pairs.size() << " (original)" << std::endl;
 
   // helper functions
 
@@ -820,34 +834,35 @@ MemoryMap<dfa_state_pair_t> BinaryDFA::build_quadratic_forward_layer(const DFA& 
   auto working_begin = curr_transition_pairs.begin();
   auto working_end = curr_transition_pairs.end();
 
-  working_end = TRY_PARALLEL_3(std::remove_if,
+  working_end = TRY_PARALLEL_MEM_3(std::remove_if,
                                working_begin,
                                working_end,
                                remove_func);
 
-  std::cout << "pair count = " << (working_end - working_begin) << " (filtered)" << std::endl;
+  // std::cout << "pair count = " << (working_end - working_begin) << " (filtered)" << std::endl;
 
   profile.tic("pre-unique");
 
-  working_end = TRY_PARALLEL_2(std::unique,
+  working_end = TRY_PARALLEL_MEM_2(std::unique,
                                working_begin,
                                working_end);
 
-  std::cout << "pair count = " << (working_end - working_begin) << " (pre sort unique)" << std::endl;
+  // std::cout << "pair count = " << (working_end - working_begin) << " (pre sort unique)" << std::endl;
 
   profile.tic("sort");
 
-  TRY_PARALLEL_2(std::sort,
-                 working_begin,
-                 working_end);
+  // see "sort hash" above: tbb::parallel_sort instead of PSTL std::sort to
+  // avoid the unbounded anonymous-memory retention. dfa_state_pair_t::operator<
+  // is a strict total order, so the sorted output is byte-identical.
+  tbb::parallel_sort(working_begin, working_end);
 
   profile.tic("post-unique");
 
-  working_end = TRY_PARALLEL_2(std::unique,
+  working_end = TRY_PARALLEL_MEM_2(std::unique,
                                working_begin,
                                working_end);
 
-  std::cout << "pair count = " << (working_end - working_begin) << " (post sort unique)" << std::endl;
+  // std::cout << "pair count = " << (working_end - working_begin) << " (post sort unique)" << std::endl;
 
   // the following truncate and rename to the next pairs file are to
   // make the next pairs updates atomic and make restarts easier.
@@ -865,6 +880,8 @@ MemoryMap<dfa_state_pair_t> BinaryDFA::build_quadratic_forward_layer(const DFA& 
 
   profile.tic("stats");
 
+  // they are used only for debugging output
+#if 0
   if(next_pairs_count >= 100000)
     {
       // stats compared to full quadratic blow up
@@ -872,7 +889,8 @@ MemoryMap<dfa_state_pair_t> BinaryDFA::build_quadratic_forward_layer(const DFA& 
       size_t bits_total = next_left_size * next_right_size;
       std::cout << "bits set = " << bits_set << " / " << bits_total << " ~ " << (double(bits_set) / double(bits_total)) << std::endl;
     }
-
+#endif
+  
   profile.tic("rename");
 
   std::string next_pairs_name = memory_map_name(layer + 1, "pairs");

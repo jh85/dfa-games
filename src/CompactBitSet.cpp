@@ -169,6 +169,11 @@ CompactBitSetIndex::CompactBitSetIndex(const CompactBitSet& bitset_in)
 {
 }
 
+CompactBitSetIndex::~CompactBitSetIndex()
+{
+  delete _compact_index;
+}
+
 size_t CompactBitSetIndex::rank(size_t index_in) const
 {
   assert(index_in < _bitset.size());

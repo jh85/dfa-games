@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <utility>
@@ -15,6 +17,20 @@ static std::vector<std::string> profile_label_stack;
 
 static std::vector<std::string> profile_total_order;
 static std::map<std::string, std::chrono::milliseconds> profile_totals;
+
+static long profile_rss_anon_kb()
+{
+  std::ifstream status("/proc/self/status");
+  std::string line;
+  while(std::getline(status, line))
+    {
+      if(line.rfind("RssAnon:", 0) == 0)
+        {
+          return std::atol(line.c_str() + 8);
+        }
+    }
+  return -1;
+}
 
 Profile::Profile(std::string name_in)
   : name(name_in),
@@ -90,7 +106,13 @@ void Profile::tic(std::string label_in)
 	{
 	  std::cout << prefix << " ";
 	}
-      std::cout << last_label << " took " << diff_seconds.count() << "s" << std::endl;
+      std::cout << last_label << " took " << diff_seconds.count() << "s";
+      long rss_anon_kb = profile_rss_anon_kb();
+      if(rss_anon_kb >= 0)
+        {
+          std::cout << " RssAnon=" << (double(rss_anon_kb) / 1048576.0) << "GiB";
+        }
+      std::cout << std::endl;
     }
 
   assert(profile_label_stack.size() > 0);
