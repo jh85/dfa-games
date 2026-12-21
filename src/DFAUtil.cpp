@@ -3,6 +3,7 @@
 #include "DFAUtil.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -10,6 +11,7 @@
 #include <queue>
 #include <set>
 #include <sstream>
+#include <tuple>
 #include <unordered_map>
 
 #include "AcceptDFA.h"
@@ -110,8 +112,28 @@ shared_dfa_ptr _reduce_aci(std::function<shared_dfa_ptr(shared_dfa_ptr, shared_d
 
   // build priority queue to optimize reduce costs
 
+  // the queue does not keep its DFAs alive: pairs are only dropped
+  // from it lazily, and a DFA that has been merged into another
+  // should be free to go as soon as it has.
+
+  struct ScoredPair
+  {
+    double score;
+    std::string hash_a;
+    std::string hash_b;
+    size_t order;
+    std::weak_ptr<const DFA> dfa_a;
+    std::weak_ptr<const DFA> dfa_b;
+
+    bool operator<(const ScoredPair& other) const
+    {
+      return std::tie(score, hash_a, hash_b, order) < std::tie(other.score, other.hash_a, other.hash_b, other.order);
+    }
+  };
+
   std::set<shared_dfa_ptr> dfas_todo;
-  std::priority_queue<std::tuple<double, std::string, std::string, shared_dfa_ptr, shared_dfa_ptr>> scored_pairs;
+  std::priority_queue<ScoredPair> scored_pairs;
+  size_t scored_pairs_order = 0;
 
   auto enqueue_pair = [&](shared_dfa_ptr dfa_a, shared_dfa_ptr dfa_b)
   {
@@ -120,7 +142,7 @@ shared_dfa_ptr _reduce_aci(std::function<shared_dfa_ptr(shared_dfa_ptr, shared_d
 	std::swap(dfa_a, dfa_b);
       }
 
-    scored_pairs.emplace(-_binary_score(dfa_a, dfa_b), dfa_a->get_hash(), dfa_b->get_hash(), dfa_a, dfa_b);
+    scored_pairs.push(ScoredPair{-_binary_score(dfa_a, dfa_b), dfa_a->get_hash(), dfa_b->get_hash(), scored_pairs_order++, dfa_a, dfa_b});
   };
 
   // add distinct DFAs and queue up pairs
@@ -153,13 +175,18 @@ shared_dfa_ptr _reduce_aci(std::function<shared_dfa_ptr(shared_dfa_ptr, shared_d
     {
       size_t start_size = dfas_todo.size();
 
-      std::tuple<double, std::string, std::string, shared_dfa_ptr, shared_dfa_ptr> scored_pair = scored_pairs.top();
+      assert(!scored_pairs.empty());
+      ScoredPair scored_pair = scored_pairs.top();
       scored_pairs.pop();
 
       // check if both DFAs are still around because we lazy cleaning up scored pairs.
 
-      shared_dfa_ptr dfa_i = std::get<3>(scored_pair);
-      shared_dfa_ptr dfa_j = std::get<4>(scored_pair);
+      shared_dfa_ptr dfa_i = scored_pair.dfa_a.lock();
+      shared_dfa_ptr dfa_j = scored_pair.dfa_b.lock();
+      if(!dfa_i || !dfa_j)
+	{
+	  continue;
+	}
       assert(dfa_i != dfa_j);
       if(!dfas_todo.contains(dfa_i) || !dfas_todo.contains(dfa_j))
 	{
@@ -617,9 +644,14 @@ shared_dfa_ptr DFAUtil::get_union(shared_dfa_ptr left_in, shared_dfa_ptr right_i
 
   auto check_output = [&](shared_dfa_ptr dfa_out)
   {
-    // paranoid checks
-    assert(dfa_out->size() >= left_in->size());
-    assert(dfa_out->size() >= right_in->size());
+    // paranoid checks. counting the strings takes a pass over each
+    // DFA, which DFA_GAMES_NO_PARANOIA skips.
+    static const bool paranoia = (std::getenv("DFA_GAMES_NO_PARANOIA") == nullptr);
+    if(paranoia)
+      {
+	assert(dfa_out->size() >= left_in->size());
+	assert(dfa_out->size() >= right_in->size());
+      }
   };
 
   std::string union_name = "union_cache/" + left_in->get_hash() + "_" + right_in->get_hash();

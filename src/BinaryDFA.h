@@ -98,8 +98,10 @@ class BinaryDFA : public DFA
   BinaryFunction leaf_func;
 
   void build_linear(const DFA&, const DFA&);
+  bool build_linear_mem(const DFA&, const DFA&);
 
   void build_quadratic(const DFA&, const DFA&);
+  bool build_quadratic_mem(const DFA&, const DFA&);
   MemoryMap<dfa_state_pair_t> build_quadratic_transition_pairs(const DFA&, const DFA&, int layer);
 
   std::function<bool(dfa_state_t, dfa_state_t)> get_filter_func() const;

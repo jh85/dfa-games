@@ -68,6 +68,18 @@ Game *get_game(std::string game_name)
 	}
       output = new BreakthroughGame(width, height);
     }
+  else if(game_name.starts_with("breakthrough-"))
+    {
+      // breakthrough-ORDER_WIDTHxHEIGHT
+      char order[64] = {0};
+      int width = 0;
+      int height = 0;
+      if(std::sscanf(game_name.c_str(), "breakthrough-%63[a-z0-9]_%dx%d", order, &width, &height) != 3)
+	{
+	  throw std::logic_error("get_name() failed parsing ordered breakthrough game name");
+	}
+      output = new BreakthroughOrderedGame(order, width, height);
+    }
   else if(game_name.starts_with("breakthroughcw_"))
     {
       int width = 0;

@@ -151,8 +151,14 @@ void MoveGraph::add_node(std::string node_name_in, int layer_in, int before_char
   add_node(node_name_in, changes);
 }
 
-shared_dfa_ptr MoveGraph::get_moves(std::string name_prefix, shared_dfa_ptr positions_in) const
+shared_dfa_ptr MoveGraph::get_moves(std::string name_prefix, shared_dfa_ptr positions_in, shared_dfa_ptr restriction_in) const
 {
+  // returns the positions reached from positions_in. given a
+  // restriction, returns only those of them that are also in the
+  // restriction: the same as intersecting the result with it, but
+  // done as early as the graph allows, which keeps the positions
+  // that the caller has no use for out of the unions on the way.
+
   Profile profile("get_moves");
 
   assert(node_names.size() >= 2);
@@ -163,9 +169,51 @@ shared_dfa_ptr MoveGraph::get_moves(std::string name_prefix, shared_dfa_ptr posi
     {
       std::ostringstream output_name_builder;
       output_name_builder << "move_nodes/" << name_prefix << "," << positions_in->get_hash();
+      if(restriction_in)
+	{
+	  output_name_builder << ",in=" << restriction_in->get_hash();
+	}
       output_name_builder << ",node=" << node_names[node_index];
 
       output_names.push_back(output_name_builder.str());
+    }
+
+  // the restriction can be applied to a node's output once the
+  // positions have their final form there, which is when no node
+  // further along changes them: from there on they only pass through
+  // unions and conditions. it is applied where that first holds.
+
+  std::vector<bool> node_restricted(node_names.size(), false);
+  if(restriction_in)
+    {
+      auto has_changes = [&](int node_index)
+      {
+	for(const change_optional& layer_change : node_changes[node_index])
+	  {
+	    if(layer_change.has_value())
+	      {
+		return true;
+	      }
+	  }
+	return false;
+      };
+
+      std::vector<bool> changes_after(node_names.size(), false);
+      for(int node_index = int(node_names.size()) - 1; node_index >= 0; --node_index)
+	{
+	  for(const move_edge& edge : node_edges[node_index])
+	    {
+	      int to_node_index = std::get<2>(edge);
+	      assert(to_node_index > node_index);
+	      if(has_changes(to_node_index) || changes_after[to_node_index])
+		{
+		  changes_after[node_index] = true;
+		}
+	    }
+
+	  node_restricted[node_index] = (!changes_after[node_index] &&
+					 (has_changes(node_index) || (node_inputs[node_index].size() == 0)));
+	}
     }
 
   std::function<shared_dfa_ptr(int)> get_node_output = [&](int node_index)
@@ -230,8 +278,16 @@ shared_dfa_ptr MoveGraph::get_moves(std::string name_prefix, shared_dfa_ptr posi
 
       profile.tic("node change");
 
-      return DFAUtil::get_change(node_positions_input,
-				 node_changes[node_index]);
+      shared_dfa_ptr node_positions_output = DFAUtil::get_change(node_positions_input,
+								 node_changes[node_index]);
+      if(node_restricted[node_index])
+	{
+	  profile.tic("node restriction");
+
+	  node_positions_output = DFAUtil::get_intersection(node_positions_output, restriction_in);
+	  std::cout << " node " << node_index << "/" << node_names.size() << " restricted: " << DFAUtil::quick_stats(node_positions_output) << std::endl;
+	}
+      return node_positions_output;
     });
   };
 
@@ -295,12 +351,18 @@ shared_dfa_ptr MoveGraph::get_moves(std::string name_prefix, shared_dfa_ptr posi
 
       for(int cleanup_node_index : cleanup_schedule.at(node_index))
 	{
-	  std::string cleanup_link = "scratch/" + output_names.at(cleanup_node_index);
-	  unlink(cleanup_link.c_str());
+	  DFA::release_name(output_names.at(cleanup_node_index));
 	}
     }
 
-  return get_node_output(int(node_names.size()) - 1);
+  shared_dfa_ptr output = get_node_output(int(node_names.size()) - 1);
+  if(DFA::cache_limited())
+    {
+      // nothing in this process asks for the last node by name
+      // again, and the name would keep its output on disk.
+      DFA::release_name(output_names.back());
+    }
+  return output;
 }
 
 int MoveGraph::get_node_index(std::string node_name_in) const

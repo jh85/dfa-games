@@ -15,7 +15,13 @@
 #include <ranges>
 #include <sstream>
 #include <string>
+#ifdef DFA_GAMES_SERIAL
+// serial builds do not link TBB
+#define DFA_GAMES_SORT(...) std::sort(__VA_ARGS__)
+#else
 #include <tbb/parallel_sort.h>
+#define DFA_GAMES_SORT(...) tbb::parallel_sort(__VA_ARGS__)
+#endif
 #include <unistd.h>
 
 #include "Flashsort.h"
@@ -110,6 +116,14 @@ void BinaryDFA::build_linear(const DFA& left_in,
 
   assert(left_in.is_linear());
   assert(leaf_func.has_left_sink(0));
+
+  // in-memory implementation when it applies
+
+  if(build_linear_mem(left_in, right_in))
+    {
+      assert(this->ready());
+      return;
+    }
 
   // 0. identify left states used, and which transitions are kept.
   //
@@ -313,6 +327,16 @@ void BinaryDFA::build_quadratic(const DFA& left_in,
   if(filter_func(initial_left, initial_right))
     {
       this->set_initial_state(shortcircuit_func(initial_left, initial_right));
+      return;
+    }
+
+  // in-memory implementation when it applies
+
+  profile.tic("mem");
+
+  if(build_quadratic_mem(left_in, right_in))
+    {
+      assert(this->ready());
       return;
     }
 
@@ -549,7 +573,7 @@ MemoryMap<dfa_state_t> BinaryDFA::build_quadratic_backward_layer(const DFA& left
   // sorts in place with no range-sized temporary and constant RSS. Result is
   // identical: comparator order is what matters, and within equal-hash groups
   // the rank payloads are interchangeable downstream.
-  tbb::parallel_sort(curr_transitions_hashed.begin(), curr_transitions_hashed.end());
+  DFA_GAMES_SORT(curr_transitions_hashed.begin(), curr_transitions_hashed.end());
 
   profile.tic("sort hash check");
 
@@ -687,7 +711,7 @@ MemoryMap<dfa_state_t> BinaryDFA::build_quadratic_backward_layer(const DFA& left
   // the result is deterministic; positions whose permutation values tie map to
   // the same output state and are interchangeable downstream, so the built DFA
   // content is unchanged.
-  tbb::parallel_sort(curr_pairs_permutation_inverse.begin(),
+  DFA_GAMES_SORT(curr_pairs_permutation_inverse.begin(),
                  curr_pairs_permutation_inverse.end(),
                  [&](dfa_state_t a, dfa_state_t b) {
                    return (curr_pairs_permutation[a] < curr_pairs_permutation[b]) ||
@@ -854,7 +878,7 @@ MemoryMap<dfa_state_pair_t> BinaryDFA::build_quadratic_forward_layer(const DFA& 
   // see "sort hash" above: tbb::parallel_sort instead of PSTL std::sort to
   // avoid the unbounded anonymous-memory retention. dfa_state_pair_t::operator<
   // is a strict total order, so the sorted output is byte-identical.
-  tbb::parallel_sort(working_begin, working_end);
+  DFA_GAMES_SORT(working_begin, working_end);
 
   profile.tic("post-unique");
 

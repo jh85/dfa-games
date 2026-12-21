@@ -57,7 +57,7 @@ public:
 
   const MoveGraph& get_move_graph_forward(int) const;
 
-  shared_dfa_ptr get_moves_backward(int, shared_dfa_ptr) const;
+  shared_dfa_ptr get_moves_backward(int, shared_dfa_ptr, shared_dfa_ptr = shared_dfa_ptr()) const;
   shared_dfa_ptr get_moves_forward(int, shared_dfa_ptr) const;
 
   std::string get_name() const;

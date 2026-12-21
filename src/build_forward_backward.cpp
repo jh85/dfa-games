@@ -94,7 +94,14 @@ int main(int argc, char **argv)
 	  ? game->get_positions_winning(side_to_move, backward_ply_max)
 	  : game->get_positions_won(side_to_move);
 
-	shared_dfa_ptr will_win = game->get_moves_backward(side_to_move, losing_by_ply[ply + 1]);
+	// only positions reachable at this ply are kept in the end.
+	// DFA_GAMES_RESTRICT_MOVES has the moves leave the others out
+	// from the start, with the same result.
+	static const bool restrict_moves = (std::getenv("DFA_GAMES_RESTRICT_MOVES") != nullptr);
+
+	shared_dfa_ptr will_win = game->get_moves_backward(side_to_move,
+							   losing_by_ply[ply + 1],
+							   restrict_moves ? positions : shared_dfa_ptr());
 
 	return DFAUtil::get_intersection(DFAUtil::get_union(backward_winning, will_win),
 					 positions);

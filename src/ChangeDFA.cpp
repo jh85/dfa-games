@@ -92,8 +92,9 @@ void ChangeDFA::build_one_pass(const DFA& dfa_in, const change_vector& changes_i
 	}
       else
 	{
-	  // copy all transitions for each state
-	  copy_layer(layer, dfa_in);
+	  // every state keeps all of its transitions, so the layer is
+	  // the same as the input's
+	  link_layer(layer, dfa_in);
 	}
       assert(this->get_layer_size(layer) == layer_size);
     }

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <utility>
@@ -17,6 +18,29 @@ static std::vector<std::string> profile_label_stack;
 
 static std::vector<std::string> profile_total_order;
 static std::map<std::string, std::chrono::milliseconds> profile_totals;
+
+// totals by kind of work, whatever it was done for: the first word of
+// the profile's name plus the step's label without its numbers. the
+// time of nested profiles counts toward each enclosing step too.
+static std::map<std::string, std::chrono::nanoseconds> profile_flat_totals;
+static std::map<std::string, size_t> profile_flat_counts;
+
+static std::string profile_flat_key(const std::string& name, const std::string& label)
+{
+  std::string key = name.substr(0, name.find(' '));
+  if(label != "")
+    {
+      key += " / ";
+      for(char c : label)
+        {
+          if((c < '0') || ('9' < c))
+            {
+              key += c;
+            }
+        }
+    }
+  return key;
+}
 
 static long profile_rss_anon_kb()
 {
@@ -115,6 +139,12 @@ void Profile::tic(std::string label_in)
       std::cout << std::endl;
     }
 
+  {
+    std::string flat_key = profile_flat_key(name, last_label);
+    profile_flat_totals[flat_key] += std::chrono::duration_cast<std::chrono::nanoseconds>(diff);
+    profile_flat_counts[flat_key] += 1;
+  }
+
   assert(profile_label_stack.size() > 0);
   std::string total_label = profile_label_stack.back();
   auto diff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(diff);
@@ -149,6 +179,27 @@ ProfileReport::~ProfileReport()
 	{
 	  std::cout << "Profile : " << label << " = " << total_s.count() << std::endl;
 	}
+    }
+
+  // the kinds of work that took the most time
+
+  std::vector<std::pair<std::chrono::nanoseconds, std::string>> flat_sorted;
+  for(const auto& [key, total] : profile_flat_totals)
+    {
+      flat_sorted.emplace_back(total, key);
+    }
+  std::sort(flat_sorted.begin(), flat_sorted.end(), std::greater<>());
+  if(flat_sorted.size() > 60)
+    {
+      flat_sorted.resize(60);
+    }
+  for(const auto& [total, key] : flat_sorted)
+    {
+      double total_seconds = std::chrono::duration<double>(total).count();
+      if(total_seconds >= 0.01)
+        {
+          std::cout << "ProfileFlat : " << total_seconds << " s in " << profile_flat_counts[key] << " steps of " << key << std::endl;
+        }
     }
 }
 

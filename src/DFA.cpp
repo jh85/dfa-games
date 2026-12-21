@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
@@ -11,11 +12,18 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <deque>
+#include <exception>
 #include <iomanip>
+#include <mutex>
 #include <numeric>
 #include <ranges>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <unordered_map>
 
 #include "DFA.h"
 #include "Profile.h"
@@ -92,6 +100,215 @@ void remove_directory(std::string directory)
     }
 }
 
+// the directory of a new temporary DFA.
+//
+// a directory that an earlier process left behind under the same name
+// (it died, or it still held DFAs when it exited) is emptied first.
+// its files must not be written to: a layer file in it can be a hard
+// link to the layer of a saved DFA (see DFA::link_layer), and filling
+// in the new DFA's states would change the saved DFA as well.
+std::string create_temporary_directory(std::string directory)
+{
+  if(mkdir(directory.c_str(), 0700) == 0)
+    {
+      return directory;
+    }
+  if(errno != EEXIST)
+    {
+      perror(("DFA mkdir " + directory).c_str());
+      throw std::runtime_error("DFA mkdir failed");
+    }
+
+  remove_directory(directory);
+  if(mkdir(directory.c_str(), 0700))
+    {
+      perror(("DFA mkdir " + directory).c_str());
+      throw std::runtime_error("DFA mkdir failed");
+    }
+  return directory;
+}
+
+////////////////////////////////////////////////////////////
+// lifetimes of saved DFAs /////////////////////////////////
+////////////////////////////////////////////////////////////
+
+// DFA_GAMES_CACHE_LIMIT_GIB=N bounds the disk space taken by DFAs
+// that this process saved and has no more use for: no DFA object
+// refers to them, and no name that the process will read again (the
+// move graph's node outputs) points to them. They stay on disk for
+// the caches to find, most recently used last, and the oldest are
+// deleted once together they take more than N GiB. N=0 deletes each
+// as soon as it is out of use.
+//
+// DFAs saved under any name outside of the caches are kept for good,
+// as are all DFAs that were on disk before the process started. The
+// names of deleted DFAs left behind in the caches point nowhere,
+// which reads as "not built yet" to everything that looks them up.
+//
+// Without the variable nothing is ever deleted, as before, and the
+// caches of a solve grow to many times the size of its results.
+
+namespace
+{
+  struct SavedDFA
+  {
+    // DFA objects of this process using the directory
+    int objects = 0;
+    // names that this process will read again
+    int pins = 0;
+    // made by this process, and not saved under a lasting name
+    bool disposable = false;
+    // size of the layer files
+    size_t bytes = 0;
+    // place in the queue of DFAs out of use, or zero when in use
+    uint64_t unused_order = 0;
+  };
+
+  std::mutex saved_dfas_mutex;
+  std::unordered_map<std::string, SavedDFA> saved_dfas;
+
+  // by hash: which characters lead anywhere in each layer of a DFA,
+  // as far as some DFA object of this process has worked it out (see
+  // DFA::note_layer_summary; -1 for a layer nobody looked at). kept
+  // for as long as the process runs, so that loading a DFA another
+  // time does not mean reading all of it another time.
+  std::unordered_map<std::string, std::vector<int>> saved_layer_summaries;
+
+  // DFAs out of use, oldest first. entries whose order no longer
+  // matches their DFA's are stale: the DFA was used again since.
+  std::deque<std::pair<std::string, uint64_t>> unused_queue;
+  uint64_t unused_order_last = 0;
+  size_t unused_bytes = 0;
+
+  // negative when there is no limit
+  double get_cache_limit_gib()
+  {
+    static const double limit = []()
+    {
+      const char *env = std::getenv("DFA_GAMES_CACHE_LIMIT_GIB");
+      if(!env)
+	{
+	  return -1.0;
+	}
+
+      char *env_end = 0;
+      double value = std::strtod(env, &env_end);
+      if((env_end == env) || (*env_end != 0) || !(value >= 0.0))
+	{
+	  throw std::runtime_error("DFA_GAMES_CACHE_LIMIT_GIB must be a number of GiB, zero or more");
+	}
+      return value;
+    }();
+    return limit;
+  }
+
+  enum NameKind {NAME_CACHE, NAME_PIN, NAME_LASTING};
+
+  NameKind get_name_kind(const std::string& name_in)
+  {
+    std::string top = name_in.substr(0, name_in.find('/'));
+    if(top == "move_nodes")
+      {
+	return NAME_PIN;
+      }
+    if(top.ends_with("_cache"))
+      {
+	return NAME_CACHE;
+      }
+    return NAME_LASTING;
+  }
+
+  // the functions below are called with saved_dfas_mutex held
+
+  // add what one DFA object knows about its layers to what is kept
+  // for the DFA with this hash.
+  void saved_dfa_note_summaries(const std::string& hash, const std::vector<int>& layer_summaries_in)
+  {
+    std::vector<int>& kept = saved_layer_summaries[hash];
+    if(kept.size() != layer_summaries_in.size())
+      {
+	kept = layer_summaries_in;
+	return;
+      }
+
+    for(size_t layer = 0; layer < layer_summaries_in.size(); ++layer)
+      {
+	if(kept[layer] < 0)
+	  {
+	    kept[layer] = layer_summaries_in[layer];
+	  }
+      }
+  }
+
+  void saved_dfa_use(SavedDFA& saved)
+  {
+    if(saved.unused_order)
+      {
+	assert(unused_bytes >= saved.bytes);
+	unused_bytes -= saved.bytes;
+	saved.unused_order = 0;
+      }
+  }
+
+  void saved_dfa_check(const std::string& hash)
+  {
+    auto search = saved_dfas.find(hash);
+    if(search == saved_dfas.end())
+      {
+	return;
+      }
+
+    SavedDFA& saved = search->second;
+    if((saved.objects > 0) || (saved.pins > 0))
+      {
+	return;
+      }
+
+    if(!saved.disposable || (get_cache_limit_gib() < 0.0))
+      {
+	// not ours to delete: nothing left to keep track of
+	saved_dfas.erase(search);
+	return;
+      }
+
+    // out of use from now on
+
+    assert(saved.unused_order == 0);
+    saved.unused_order = ++unused_order_last;
+    unused_queue.emplace_back(hash, saved.unused_order);
+    unused_bytes += saved.bytes;
+
+    // delete the DFAs longest out of use while over the limit
+
+    const double unused_bytes_max = get_cache_limit_gib() * double(size_t(1) << 30);
+    while((double(unused_bytes) > unused_bytes_max) && !unused_queue.empty())
+      {
+	std::pair<std::string, uint64_t> oldest = unused_queue.front();
+	unused_queue.pop_front();
+
+	auto oldest_search = saved_dfas.find(oldest.first);
+	if((oldest_search == saved_dfas.end()) ||
+	   (oldest_search->second.unused_order != oldest.second))
+	  {
+	    continue;
+	  }
+
+	assert(oldest_search->second.objects == 0);
+	assert(oldest_search->second.pins == 0);
+	assert(unused_bytes >= oldest_search->second.bytes);
+	unused_bytes -= oldest_search->second.bytes;
+	saved_dfas.erase(oldest_search);
+
+	remove_directory("scratch/dfas_by_hash/" + oldest.first);
+      }
+  }
+}
+
+bool DFA::cache_limited()
+{
+  return get_cache_limit_gib() >= 0.0;
+}
+
 DFATransitionsReference::DFATransitionsReference(const MemoryMap<dfa_state_t>& layer_transitions_in,
 						 size_t state_in,
 						 int layer_shape_in)
@@ -117,10 +334,151 @@ DFATransitionsReference::DFATransitionsReference(const DFATransitionsReference& 
   assert(offset + layer_shape <= size_temp);
 }
 
+// summary of the transitions of a layer's states for the linear
+// bound: bit c is set if some state has a transition on character c
+// that does not reject, and bit 30 if some transition goes straight
+// to the accept state. the two constant states are left out by the
+// callers.
+
+// Make a file that was just written end after its first bytes_in bytes.
+//
+// Nearly always it ends there already, and then this must not call
+// ftruncate(): XFS writes a file's pending data to disk and waits for
+// it whenever the file is truncated, also when the size stays what it
+// was. That turns every layer written into a synchronous disk write,
+// which is most of the time a big operation takes and is pointless for
+// the many DFAs that are deleted again within seconds. Durability is
+// DFA::sync_files()'s job.
+// open a layer file that bytes_in bytes are about to be written to,
+// from its start.
+//
+// the file exists already when the layer had its two constant states
+// and room for more. writing less than its length means cutting the
+// file short afterwards, and XFS makes that expensive: a file that was
+// cut is written to disk when it is closed (xfs_file_release and
+// XFS_ITRUNCATED), which took milliseconds for each small layer of
+// each DFA and added up to a third of the time of a mid-sized solve.
+// a file that would have to be cut is replaced by a new one instead.
+static int open_layer_file_for_write(const std::string& file_name, size_t bytes_in)
+{
+  struct stat stat_buffer;
+  if((stat(file_name.c_str(), &stat_buffer) == 0) &&
+     (size_t(stat_buffer.st_size) > bytes_in))
+    {
+      if(unlink(file_name.c_str()))
+	{
+	  perror(("unlink " + file_name).c_str());
+	  throw std::runtime_error("unlink() failed");
+	}
+    }
+
+  int fildes = open(file_name.c_str(), O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
+  if(fildes == -1)
+    {
+      perror(("open " + file_name).c_str());
+      throw std::runtime_error("open() failed");
+    }
+  return fildes;
+}
+
+// map a layer's file for writing with room for size_in transitions,
+// as MemoryMap<dfa_state_t>(file_name_in, size_in) does, but without
+// ever cutting a file short (see open_layer_file_for_write): a file
+// that is too long is replaced. keep_in tells whether the transitions
+// it holds are still needed, which then means copying them.
+static void map_layer_file_for_write(MemoryMap<dfa_state_t>& transitions_in,
+				     const std::string& file_name_in,
+				     size_t size_in,
+				     bool keep_in)
+{
+  struct stat stat_buffer;
+  if((stat(file_name_in.c_str(), &stat_buffer) == 0) &&
+     (size_t(stat_buffer.st_size) > size_in * sizeof(dfa_state_t)))
+    {
+      std::vector<dfa_state_t> kept;
+      if(keep_in)
+	{
+	  transitions_in.mmap();
+	  assert(transitions_in.size() >= size_in);
+	  kept.assign(transitions_in.begin(), transitions_in.begin() + size_in);
+	}
+      transitions_in.munmap();
+
+      int fildes = open_layer_file_for_write(file_name_in, size_in * sizeof(dfa_state_t));
+      if(keep_in)
+	{
+	  write_buffer(fildes, kept.data(), kept.size());
+	}
+      if(close(fildes))
+	{
+	  perror("close");
+	  throw std::runtime_error("close() failed");
+	}
+    }
+
+  transitions_in = MemoryMap<dfa_state_t>(file_name_in, size_in);
+}
+
+static void truncate_written_file(int fildes, size_t bytes_in)
+{
+  struct stat stat_buffer;
+  if(fstat(fildes, &stat_buffer))
+    {
+      perror("fstat");
+      throw std::runtime_error("fstat() failed");
+    }
+  if(size_t(stat_buffer.st_size) == bytes_in)
+    {
+      return;
+    }
+
+  if(ftruncate(fildes, bytes_in))
+    {
+      perror("ftruncate");
+      throw std::runtime_error("ftruncate() failed");
+    }
+}
+
+static const int LAYER_SUMMARY_ACCEPT = 1 << 30;
+static const int LAYER_SUMMARY_SHAPE_MAX = 30;
+
+static int summarize_transitions(const dfa_state_t *transitions, size_t state_count, int layer_shape)
+{
+  assert(layer_shape <= LAYER_SUMMARY_SHAPE_MAX);
+
+  const size_t block_states = size_t(1) << 16;
+  std::ranges::iota_view block_view(size_t(0), (state_count + block_states - 1) / block_states);
+
+  auto summarize_block = [&](size_t block)
+  {
+    const size_t state_begin = block * block_states;
+    const size_t state_end = std::min(state_begin + block_states, state_count);
+
+    int summary = 0;
+    const dfa_state_t *row = transitions + state_begin * size_t(layer_shape);
+    for(size_t state = state_begin; state < state_end; ++state, row += layer_shape)
+      {
+	for(int c = 0; c < layer_shape; ++c)
+	  {
+	    summary |= int(row[c] != 0) << c;
+	    summary |= (row[c] == 1) ? LAYER_SUMMARY_ACCEPT : 0;
+	  }
+      }
+    return summary;
+  };
+
+  return TRY_PARALLEL_5(std::transform_reduce,
+			block_view.begin(),
+			block_view.end(),
+			0,
+			[](int a, int b) {return a | b;},
+			summarize_block);
+}
+
 DFA::DFA(const dfa_shape_t& shape_in)
   : shape(shape_in),
     ndim(int(shape.size())),
-    directory(create_directory("scratch/temp/" + std::to_string(next_dfa_id++))),
+    directory(create_temporary_directory("scratch/temp/" + std::to_string(next_dfa_id++))),
     layer_file_names(get_layer_file_names(int(shape_in.size()), directory)),
     layer_sizes(),
     layer_transitions(),
@@ -154,6 +512,8 @@ DFA::DFA(const dfa_shape_t& shape_in)
   assert(layer_file_names.size() == ndim);
   assert(layer_transitions.size() == ndim);
 
+  layer_summaries.assign(size_t(ndim), -1);
+
   // finish size_cache initialization
   size_cache[0] = 0.0;
 }
@@ -180,6 +540,8 @@ DFA::DFA(const dfa_shape_t& shape_in, std::string name_in)
       layer_sizes.push_back(layer_transitions[layer].size() / layer_shape);
     }
 
+  layer_summaries.assign(size_t(ndim), -1);
+
   MemoryMap<dfa_state_t> initial_state_mmap(directory + "/initial_state");
   if(initial_state_mmap.size() != 1)
     {
@@ -190,6 +552,20 @@ DFA::DFA(const dfa_shape_t& shape_in, std::string name_in)
   hash = parse_hash(name_in);
   assert(hash);
   assert(hash->length() == 64);
+
+  {
+    std::lock_guard<std::mutex> lock(saved_dfas_mutex);
+    SavedDFA& saved = saved_dfas[*hash];
+    saved_dfa_use(saved);
+    saved.objects += 1;
+    saved.bytes = get_layers_bytes();
+    auto summaries_search = saved_layer_summaries.find(*hash);
+    if((summaries_search != saved_layer_summaries.end()) &&
+       (summaries_search->second.size() == size_t(ndim)))
+      {
+	layer_summaries = summaries_search->second;
+      }
+  }
 }
 
 DFA::~DFA() noexcept(false)
@@ -197,6 +573,16 @@ DFA::~DFA() noexcept(false)
   if(temporary)
     {
       remove_directory(directory);
+    }
+  else if(hash)
+    {
+      std::lock_guard<std::mutex> lock(saved_dfas_mutex);
+      auto search = saved_dfas.find(*hash);
+      if(search != saved_dfas.end())
+	{
+	  search->second.objects -= 1;
+	  saved_dfa_check(*hash);
+	}
     }
 
   if(linear_bound)
@@ -288,6 +674,22 @@ dfa_state_t DFA::add_state_by_reference(int layer, const DFATransitionsReference
   return this->add_state(layer, temp_states);
 }
 
+void DFA::note_layer_summary(int layer, const dfa_state_t *transitions_in, size_t layer_size_in) const
+{
+  // transitions_in holds all layer_size_in states of the layer.
+
+  int layer_shape = get_layer_shape(layer);
+  if(layer_shape > LAYER_SUMMARY_SHAPE_MAX)
+    {
+      return;
+    }
+
+  assert(layer_size_in >= 2);
+  layer_summaries[layer] = summarize_transitions(transitions_in + 2 * size_t(layer_shape),
+						 layer_size_in - 2,
+						 layer_shape);
+}
+
 void DFA::build_layer(int layer, size_t layer_size_in, std::function<void(dfa_state_t, dfa_state_t *)> populate_func)
 {
   assert(initial_state == ~dfa_state_t(0));
@@ -304,11 +706,8 @@ void DFA::build_layer(int layer, size_t layer_size_in, std::function<void(dfa_st
 
   layer_transitions[layer].munmap();
 
-  int fildes = open(layer_transitions[layer].filename().c_str(), O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
-  if(fildes == -1)
-    {
-      throw std::runtime_error("open() failed");
-    }
+  int fildes = open_layer_file_for_write(layer_transitions[layer].filename(),
+					 size_t(layer_size_in) * size_t(layer_shape) * sizeof(dfa_state_t));
 
   // write file in chunks
 
@@ -323,6 +722,8 @@ void DFA::build_layer(int layer, size_t layer_size_in, std::function<void(dfa_st
 
   std::vector<dfa_state_t> chunk_iota(chunk_states);
   std::iota(chunk_iota.begin(), chunk_iota.end(), 0);
+
+  int layer_summary = (layer_shape <= LAYER_SUMMARY_SHAPE_MAX) ? 0 : -1;
 
   for(size_t chunk_start = 0; chunk_start < layer_size_in; chunk_start += chunk_states)
     {
@@ -356,14 +757,18 @@ void DFA::build_layer(int layer, size_t layer_size_in, std::function<void(dfa_st
                          populate_buffer);
         }
 
+      if(layer_summary >= 0)
+	{
+	  size_t chunk_skip = (chunk_start == 0) ? 2 : 0;
+	  layer_summary |= summarize_transitions(chunk_buffer.data() + chunk_skip * size_t(layer_shape),
+						 chunk_size - chunk_skip,
+						 layer_shape);
+	}
+
       write_buffer(fildes, chunk_buffer.data(), chunk_buffer.size());
     }
 
-  if(ftruncate(fildes, size_t(layer_size_in) * size_t(get_layer_shape(layer)) * sizeof(dfa_state_t)))
-    {
-      perror("ftruncate");
-      throw std::runtime_error("ftruncate() failed");
-    }
+  truncate_written_file(fildes, size_t(layer_size_in) * size_t(get_layer_shape(layer)) * sizeof(dfa_state_t));
 
     if(close(fildes))
     {
@@ -372,9 +777,89 @@ void DFA::build_layer(int layer, size_t layer_size_in, std::function<void(dfa_st
     }
 
   layer_sizes[layer] = layer_size_in;
+  layer_summaries[layer] = layer_summary;
   // open layer transitions for read only
   layer_transitions[layer] = MemoryMap<dfa_state_t>(layer_file_names[layer], true);
   assert(layer_transitions[layer].size() == size_t(layer_size_in) * size_t(get_layer_shape(layer)));
+}
+
+dfa_state_t *DFA::build_layer_open(int layer, size_t layer_size_in)
+{
+  // size a layer for layer_size_in states and return its writable
+  // transitions so the caller can fill in states 2 and up directly
+  // (in parallel if it wants to). the two constant states are filled
+  // in here.
+
+  assert(initial_state == ~dfa_state_t(0));
+  assert(0 <= layer);
+  assert(layer < ndim);
+
+  assert(layer_sizes[layer] == 2);
+  assert(2 <= layer_size_in);
+  assert(layer_size_in < ~dfa_state_t(0));
+
+  int layer_shape = get_layer_shape(layer);
+
+  map_layer_file_for_write(layer_transitions[layer], layer_file_names[layer], size_t(layer_size_in) * size_t(layer_shape), false);
+  layer_sizes[layer] = layer_size_in;
+
+  dfa_state_t *transitions = layer_transitions[layer].begin();
+  for(dfa_state_t state = 0; state < 2; ++state)
+    {
+      for(int c = 0; c < layer_shape; ++c)
+	{
+	  transitions[state * layer_shape + c] = state;
+	}
+    }
+
+  return transitions;
+}
+
+void DFA::build_layer_write(int layer, size_t layer_size_in, const dfa_state_t *transitions_in)
+{
+  // write a whole layer from memory. transitions_in holds every state
+  // of the layer, constant states included.
+
+  assert(initial_state == ~dfa_state_t(0));
+  assert(0 <= layer);
+  assert(layer < ndim);
+
+  assert(layer_sizes[layer] == 2);
+  assert(2 <= layer_size_in);
+  assert(layer_size_in < ~dfa_state_t(0));
+
+  int layer_shape = get_layer_shape(layer);
+  for(dfa_state_t state = 0; state < 2; ++state)
+    {
+      for(int c = 0; c < layer_shape; ++c)
+	{
+	  assert(transitions_in[state * layer_shape + c] == state);
+	}
+    }
+
+  layer_transitions[layer].munmap();
+
+  size_t layer_transitions_size = size_t(layer_size_in) * size_t(layer_shape);
+
+  int fildes = open_layer_file_for_write(layer_transitions[layer].filename(),
+					 layer_transitions_size * sizeof(dfa_state_t));
+
+  note_layer_summary(layer, transitions_in, layer_size_in);
+
+  write_buffer(fildes, transitions_in, layer_transitions_size);
+
+  truncate_written_file(fildes, layer_transitions_size * sizeof(dfa_state_t));
+
+  if(close(fildes))
+    {
+      perror("close");
+      throw std::runtime_error("close() failed");
+    }
+
+  layer_sizes[layer] = layer_size_in;
+  // open layer transitions for read only
+  layer_transitions[layer] = MemoryMap<dfa_state_t>(layer_file_names[layer], true);
+  assert(layer_transitions[layer].size() == layer_transitions_size);
 }
 
 void DFA::copy_layer(int layer, const DFA& dfa_in)
@@ -389,7 +874,7 @@ void DFA::copy_layer(int layer, const DFA& dfa_in)
   assert(dfa_in.get_layer_size(layer) >= 2);
 
   layer_sizes[layer] = dfa_in.get_layer_size(layer);
-  layer_transitions[layer] = MemoryMap<dfa_state_t>(layer_file_names[layer], size_t(layer_sizes[layer]) * size_t(get_layer_shape(layer)));
+  map_layer_file_for_write(layer_transitions[layer], layer_file_names[layer], size_t(layer_sizes[layer]) * size_t(get_layer_shape(layer)), false);
   assert(layer_transitions[layer].size() == dfa_in.layer_transitions[layer].size());
 
   // make sure the source layer is mapped
@@ -399,6 +884,53 @@ void DFA::copy_layer(int layer, const DFA& dfa_in)
                  dfa_in.layer_transitions[layer].begin(),
                  dfa_in.layer_transitions[layer].end(),
                  layer_transitions[layer].begin());
+
+  layer_summaries[layer] = dfa_in.layer_summaries[layer];
+}
+
+void DFA::link_layer(int layer, const DFA& dfa_in)
+{
+  // same result as copy_layer(), without copying: layer files are
+  // never modified once their DFA is built, so this DFA can share
+  // the file of dfa_in through a hard link. copies instead if the
+  // file cannot be linked, as when it is on another file system.
+
+  assert(dfa_in.ready());
+
+  assert(initial_state == ~dfa_state_t(0));
+  assert(0 <= layer);
+  assert(layer < ndim);
+
+  assert(layer_sizes[layer] == 2);
+  assert(dfa_in.get_layer_size(layer) >= 2);
+
+  static const bool link_disabled = (std::getenv("DFA_GAMES_NO_LINK") != nullptr);
+
+  std::string link_name = layer_file_names[layer] + ".link";
+  if(link_disabled ||
+     link(dfa_in.layer_file_names[layer].c_str(), link_name.c_str()))
+    {
+      copy_layer(layer, dfa_in);
+      return;
+    }
+
+  // swap the link in for this layer's placeholder file
+
+  layer_transitions[layer].munmap();
+  if(rename(link_name.c_str(), layer_file_names[layer].c_str()))
+    {
+      perror("link_layer rename");
+      throw std::runtime_error("link_layer rename failed");
+    }
+
+  layer_sizes[layer] = dfa_in.get_layer_size(layer);
+  layer_transitions[layer] = MemoryMap<dfa_state_t>(layer_file_names[layer], true);
+  if(layer_transitions[layer].size() != size_t(layer_sizes[layer]) * size_t(get_layer_shape(layer)))
+    {
+      throw std::runtime_error("link_layer found a layer file of the wrong size");
+    }
+
+  layer_summaries[layer] = dfa_in.layer_summaries[layer];
 }
 
 void DFA::set_initial_state(dfa_state_t initial_state_in)
@@ -414,11 +946,100 @@ void DFA::set_initial_state(dfa_state_t initial_state_in)
       size_t expected_transitions_size = size_t(layer_sizes[layer]) * size_t(layer_shape);
       if(layer_transitions[layer].size() != expected_transitions_size)
 	{
-	  layer_transitions[layer] = MemoryMap<dfa_state_t>(layer_file_names[layer], expected_transitions_size);
+	  // the layer's file had room for more states than it got
+	  map_layer_file_for_write(layer_transitions[layer], layer_file_names[layer], expected_transitions_size, true);
 	}
     }
 
   assert(ready());
+}
+
+std::string DFA::calculate_hash_tree() const
+{
+  // hash that many threads can work on at once: each layer is cut
+  // into pieces of a fixed size, the pieces are hashed on their own,
+  // and the layer's hash is the hash of its pieces' hashes. the
+  // DFA's hash covers the same header as calculate_hash() followed
+  // by the layers' hashes. the values differ from calculate_hash()'s
+  // by design, so the two kinds cannot be confused.
+
+  const size_t piece_bytes = size_t(1) << 23;
+  static const EVP_MD *hash_implementation = EVP_sha256();
+
+  struct Piece
+  {
+    int layer;
+    size_t piece;
+  };
+  std::vector<Piece> pieces;
+  std::vector<std::vector<unsigned char>> layer_piece_hashes{static_cast<size_t>(ndim)};
+  for(int layer = 0; layer < ndim; ++layer)
+    {
+      size_t layer_bytes = layer_transitions[layer].length();
+      size_t layer_pieces = (layer_bytes + piece_bytes - 1) / piece_bytes;
+      layer_piece_hashes[size_t(layer)].resize(layer_pieces * SHA256_DIGEST_LENGTH);
+      for(size_t piece = 0; piece < layer_pieces; ++piece)
+	{
+	  pieces.push_back(Piece{layer, piece});
+	}
+    }
+
+  auto hash_piece = [&](const Piece& piece)
+  {
+    size_t layer_bytes = layer_transitions[piece.layer].length();
+    size_t piece_begin = piece.piece * piece_bytes;
+    size_t piece_end = std::min(piece_begin + piece_bytes, layer_bytes);
+
+    const unsigned char *layer_data = reinterpret_cast<const unsigned char *>(&(layer_transitions[piece.layer][0]));
+    unsigned int output_length = 0;
+    if(!EVP_Digest(layer_data + piece_begin,
+		   piece_end - piece_begin,
+		   layer_piece_hashes[size_t(piece.layer)].data() + piece.piece * SHA256_DIGEST_LENGTH,
+		   &output_length,
+		   hash_implementation,
+		   NULL))
+      {
+	throw std::runtime_error("EVP_Digest failed");
+      }
+    assert(output_length == SHA256_DIGEST_LENGTH);
+  };
+
+  TRY_PARALLEL_3(std::for_each, pieces.begin(), pieces.end(), hash_piece);
+
+  unsigned char hash_output[SHA256_DIGEST_LENGTH];
+  EVP_MD_CTX *hash_context = EVP_MD_CTX_create();
+  if(!hash_context)
+    {
+      throw std::runtime_error("EVP_MD_CTX_create failed");
+    }
+
+  static const char hash_kind[] = "dfa-games layered hash 1";
+  EVP_DigestInit_ex(hash_context, hash_implementation, NULL);
+  EVP_DigestUpdate(hash_context, hash_kind, sizeof(hash_kind));
+  EVP_DigestUpdate(hash_context, &initial_state, sizeof(initial_state));
+  EVP_DigestUpdate(hash_context, shape.data(), shape.size() * sizeof(shape[0]));
+  EVP_DigestUpdate(hash_context, layer_sizes.data(), layer_sizes.size() * sizeof(layer_sizes[0]));
+  for(int layer = 0; layer < ndim; ++layer)
+    {
+      const std::vector<unsigned char>& piece_hashes = layer_piece_hashes[size_t(layer)];
+      unsigned char layer_hash[SHA256_DIGEST_LENGTH];
+      unsigned int output_length = 0;
+      if(!EVP_Digest(piece_hashes.data(), piece_hashes.size(), layer_hash, &output_length, hash_implementation, NULL))
+	{
+	  throw std::runtime_error("EVP_Digest failed");
+	}
+      EVP_DigestUpdate(hash_context, layer_hash, sizeof(layer_hash));
+    }
+  EVP_DigestFinal_ex(hash_context, hash_output, 0);
+  EVP_MD_CTX_destroy(hash_context);
+
+  std::stringstream ss;
+  for(int i = 0; i < SHA256_DIGEST_LENGTH; i++)
+    {
+      ss << std::hex << std::setw(2) << std::setfill('0') << (int)hash_output[i];
+    }
+
+  return ss.str();
 }
 
 std::string DFA::calculate_hash() const
@@ -428,6 +1049,28 @@ std::string DFA::calculate_hash() const
   assert(ready());
 
   mmap();
+
+  // DFA_GAMES_HASH=layered picks the hash that is computed in
+  // parallel. the default stays the plain SHA-256 of the whole DFA,
+  // which is what names every DFA saved so far.
+
+  static const bool use_tree_hash = []()
+  {
+    const char *env = std::getenv("DFA_GAMES_HASH");
+    if(!env || (std::string(env) == "sha256"))
+      {
+	return false;
+      }
+    if(std::string(env) == "layered")
+      {
+	return true;
+      }
+    throw std::runtime_error("DFA_GAMES_HASH must be sha256 or layered");
+  }();
+  if(use_tree_hash)
+    {
+      return calculate_hash_tree();
+    }
 
   unsigned char hash_output[SHA256_DIGEST_LENGTH];
   static const EVP_MD *hash_implementation = EVP_sha256();
@@ -529,6 +1172,33 @@ dfa_state_t DFA::get_initial_state() const
   return initial_state;
 }
 
+const dfa_state_t *DFA::get_layer_data(int layer) const
+{
+  assert((0 <= layer) && (layer < ndim));
+
+  layer_transitions[layer].mmap();
+  return layer_transitions[layer].begin();
+}
+
+size_t DFA::get_layers_bytes() const
+{
+  // roughly the disk space that the DFA's directory takes: every
+  // file fills whole blocks and has an inode, which is most of the
+  // space of a small DFA.
+
+  const size_t block_bytes = 4096;
+  const size_t inode_bytes = 512;
+
+  // size_cache, initial_state and the directory itself
+  size_t bytes = 3 * (block_bytes + inode_bytes);
+  for(int layer = 0; layer < ndim; ++layer)
+    {
+      size_t layer_bytes = layer_sizes[layer] * size_t(get_layer_shape(layer)) * sizeof(dfa_state_t);
+      bytes += (layer_bytes + block_bytes - 1) / block_bytes * block_bytes + inode_bytes;
+    }
+  return bytes;
+}
+
 int DFA::get_layer_shape(int layer) const
 {
   assert((0 <= layer) && (layer < ndim));
@@ -575,6 +1245,35 @@ const DFALinearBound& DFA::get_linear_bound() const
 
 	  std::vector<bool>& curr_bounds = bounds[layer];
 	  const MemoryMap<dfa_state_t>& curr_transitions = layer_transitions[layer];
+
+	  // narrow shape case
+
+	  // narrow shape with the layer already summarized, or
+	  // summarized now
+
+	  if(layer_shape <= LAYER_SUMMARY_SHAPE_MAX)
+	    {
+	      if(layer_summaries[layer] < 0)
+		{
+		  note_layer_summary(layer, &(curr_transitions[0]), layer_size);
+		}
+	      int layer_summary = layer_summaries[layer];
+	      assert(layer_summary >= 0);
+
+	      if(layer_summary & LAYER_SUMMARY_ACCEPT)
+		{
+		  reached_accept_all = true;
+		}
+	      for(int i = 0; i < layer_shape; ++i)
+		{
+		  if(layer_summary & (1 << i))
+		    {
+		      curr_bounds[i] = true;
+		    }
+		}
+
+	      continue;
+	    }
 
 	  // narrow shape case
 
@@ -650,6 +1349,14 @@ const DFALinearBound& DFA::get_linear_bound() const
 	}
 
       linear_bound = new DFALinearBound(shape, bounds);
+
+      if(hash)
+	{
+	  // the layers may have been read just now to find this out.
+	  // keep the result for the next time this DFA is loaded.
+	  std::lock_guard<std::mutex> lock(saved_dfas_mutex);
+	  saved_dfa_note_summaries(*hash, layer_summaries);
+	}
     }
 
   return *linear_bound;
@@ -819,6 +1526,17 @@ void DFA::save(std::string name_in) const
 	}
     }
 
+  NameKind name_kind = get_name_kind(name_in);
+  std::optional<std::string> hash_before = (name_kind == NAME_PIN) ? parse_hash(name_in) : std::optional<std::string>();
+
+  if(name_kind == NAME_LASTING)
+    {
+      // results are flushed to disk before they get their name even
+      // when DFA_GAMES_NO_SYNC leaves everything else to the
+      // operating system: a solve resumes from them after a crash.
+      sync_files();
+    }
+
   unlink(symlink_path.c_str());
 
   int ret = symlink(symlink_target.c_str(), symlink_path.c_str());
@@ -828,7 +1546,136 @@ void DFA::save(std::string name_in) const
       throw std::runtime_error("DFA save symlink failed");
     }
 
+  {
+    std::lock_guard<std::mutex> lock(saved_dfas_mutex);
+    if(name_kind == NAME_PIN)
+      {
+	SavedDFA& saved = saved_dfas[get_hash()];
+	saved_dfa_use(saved);
+	saved.pins += 1;
+
+	// the name no longer keeps what it pointed to before
+	if(hash_before)
+	  {
+	    auto search = saved_dfas.find(*hash_before);
+	    if((search != saved_dfas.end()) && (search->second.pins > 0))
+	      {
+		search->second.pins -= 1;
+		saved_dfa_check(*hash_before);
+	      }
+	  }
+      }
+    else if(name_kind == NAME_LASTING)
+      {
+	auto search = saved_dfas.find(get_hash());
+	if(search != saved_dfas.end())
+	  {
+	    search->second.disposable = false;
+	  }
+      }
+  }
+
   name = name_in;
+}
+
+void DFA::sync_files() const
+{
+  // waits until the files of a saved DFA are on disk.
+
+  assert(!temporary);
+
+  std::vector<std::string> file_names = layer_file_names;
+  file_names.push_back(directory + "/size_cache");
+  file_names.push_back(directory + "/initial_state");
+
+  auto sync_file = [](const std::string& file_name)
+  {
+    int fildes = open(file_name.c_str(), O_RDONLY);
+    if(fildes == -1)
+      {
+	perror(("DFA sync open " + file_name).c_str());
+	throw std::runtime_error("DFA sync open failed");
+      }
+    if(fsync(fildes))
+      {
+	perror(("DFA sync fsync " + file_name).c_str());
+	throw std::runtime_error("DFA sync fsync failed");
+      }
+    if(close(fildes))
+      {
+	perror(("DFA sync close " + file_name).c_str());
+	throw std::runtime_error("DFA sync close failed");
+      }
+  };
+
+  // the files at the same time: each fsync() waits for the file
+  // system's log to reach the disk, and calls that wait together
+  // share one write of it. one after another they took 0.1 s each
+  // on a busy file system.
+
+  const size_t sync_threads = std::min(file_names.size(), size_t(16));
+  std::atomic<size_t> next_file(0);
+  std::mutex error_mutex;
+  std::exception_ptr error;
+  {
+    std::vector<std::thread> threads;
+    for(size_t t = 0; t < sync_threads; ++t)
+      {
+	threads.emplace_back([&]()
+	{
+	  try
+	    {
+	      for(size_t i = next_file++; i < file_names.size(); i = next_file++)
+		{
+		  sync_file(file_names[i]);
+		}
+	    }
+	  catch(...)
+	    {
+	      std::lock_guard<std::mutex> lock(error_mutex);
+	      if(!error)
+		{
+		  error = std::current_exception();
+		}
+	    }
+	});
+      }
+    for(std::thread& thread : threads)
+      {
+	thread.join();
+      }
+  }
+  if(error)
+    {
+      std::rethrow_exception(error);
+    }
+
+  // and then the directory holding them
+  sync_file(directory);
+}
+
+void DFA::release_name(std::string name_in)
+{
+  // removes a name given by save(). the DFA itself stays, unless
+  // DFA_GAMES_CACHE_LIMIT_GIB has it deleted for being out of use.
+
+  assert(!name_in.starts_with("dfas_by_hash/"));
+
+  std::optional<std::string> hash_before = parse_hash(name_in);
+
+  std::string symlink_path = std::string("scratch/") + name_in;
+  unlink(symlink_path.c_str());
+
+  if(hash_before && (get_name_kind(name_in) == NAME_PIN))
+    {
+      std::lock_guard<std::mutex> lock(saved_dfas_mutex);
+      auto search = saved_dfas.find(*hash_before);
+      if((search != saved_dfas.end()) && (search->second.pins > 0))
+	{
+	  search->second.pins -= 1;
+	  saved_dfa_check(*hash_before);
+	}
+    }
 }
 
 void DFA::save_by_hash() const
@@ -842,19 +1689,34 @@ void DFA::save_by_hash() const
   std::string directory_new = std::string("scratch/dfas_by_hash/") + get_hash();
   // TODO: check if hash directory already exists and share carefully
 
-  // flush state to disk
+  // flush state to disk, so that a DFA found under its hash after a
+  // system crash is complete. DFA_GAMES_NO_SYNC leaves the flushing
+  // to the operating system: faster, but after a crash or power loss
+  // (not after the program alone dying) the DFAs saved last cannot
+  // be trusted.
 
-  for(int layer = 0; layer < ndim; ++layer)
+  static const bool sync_on_save = (std::getenv("DFA_GAMES_NO_SYNC") == nullptr);
+
+  if(sync_on_save)
     {
-      layer_transitions.at(layer).msync();
-    }
+      for(int layer = 0; layer < ndim; ++layer)
+	{
+	  layer_transitions.at(layer).msync();
+	}
 
-  size_cache.msync();
+      size_cache.msync();
+    }
 
   // write initial state to disk
   MemoryMap<dfa_state_t> initial_state_mmap(directory + "/initial_state", size_t(1));
   initial_state_mmap[0] = initial_state;
-  initial_state_mmap.msync();
+  if(sync_on_save)
+    {
+      initial_state_mmap.msync();
+    }
+
+  struct stat directory_new_stat;
+  bool directory_new_existed = (lstat(directory_new.c_str(), &directory_new_stat) == 0);
 
   remove_directory(directory_new);
 
@@ -864,6 +1726,19 @@ void DFA::save_by_hash() const
       perror("DFA save rename");
       throw std::runtime_error("DFA save rename failed");
     }
+
+  {
+    std::lock_guard<std::mutex> lock(saved_dfas_mutex);
+    SavedDFA& saved = saved_dfas[get_hash()];
+    saved_dfa_use(saved);
+    saved.objects += 1;
+    saved.bytes = get_layers_bytes();
+    if(!directory_new_existed)
+      {
+	saved.disposable = true;
+      }
+    saved_dfa_note_summaries(get_hash(), layer_summaries);
+  }
 
   // repoint internal state at new directory
 
@@ -898,6 +1773,8 @@ double DFA::size() const
 
   if(size_cache[0] == 0.0)
     {
+      Profile profile("size");
+
       mmap();
 
       std::vector<double> previous_counts({0, 1}); // reject, accept

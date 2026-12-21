@@ -5,7 +5,9 @@
 #include <cassert>
 #include <format>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "DFAUtil.h"
 
@@ -383,4 +385,146 @@ BreakthroughRowWiseGame::BreakthroughRowWiseGame(int width_in, int height_in)
 int BreakthroughRowWiseGame::calculate_layer(int row, int column) const
 {
   return row * width + column;
+}
+
+static std::vector<int> parse_breakthrough_order(std::string order, int width, int height)
+{
+  // returns the layer of each cell (row * width + column)
+
+  if(order.size() < 2)
+    {
+      throw std::logic_error("breakthrough order needs a letter and digits");
+    }
+
+  const char kind = order[0];
+  const bool by_rows = (kind == 'r') || (kind == 's') || (kind == 'i');
+  const bool by_columns = (kind == 'c') || (kind == 'z');
+  if(!by_rows && !by_columns)
+    {
+      throw std::logic_error("breakthrough order must start with r, s, i, c or z");
+    }
+  const bool snake = (kind == 's') || (kind == 'z');
+  const bool interleave = (kind == 'i');
+
+  const int line_count = by_rows ? height : width;
+  const int line_size = by_rows ? width : height;
+
+  auto parse_permutation = [](std::string digits, int size)
+  {
+    if(int(digits.size()) != size)
+      {
+        throw std::logic_error("breakthrough order needs one digit per line");
+      }
+
+    std::vector<int> output;
+    std::vector<bool> seen(size_t(size), false);
+    for(char digit : digits)
+      {
+        int value = digit - '0';
+        if((value < 0) || (size <= value) || seen[size_t(value)])
+          {
+            throw std::logic_error("breakthrough order must list every line once");
+          }
+        seen[size_t(value)] = true;
+        output.push_back(value);
+      }
+    return output;
+  };
+
+  // optional "k" and the order of the cells within each line
+
+  std::string line_digits = order.substr(1);
+  std::vector<int> within;
+  size_t within_start = line_digits.find('k');
+  if(within_start != std::string::npos)
+    {
+      within = parse_permutation(line_digits.substr(within_start + 1), line_size);
+      line_digits = line_digits.substr(0, within_start);
+    }
+  else
+    {
+      for(int j = 0; j < line_size; ++j)
+        {
+          within.push_back(j);
+        }
+    }
+
+  const std::vector<int> lines = parse_permutation(line_digits, line_count);
+
+  std::vector<int> layers(size_t(width * height), -1);
+  int layer = 0;
+  auto visit = [&](int line, int offset)
+  {
+    int row = by_rows ? line : offset;
+    int column = by_rows ? offset : line;
+    layers[size_t(row * width + column)] = layer++;
+  };
+
+  if(interleave)
+    {
+      // lines two at a time, alternating between them
+      for(int i = 0; i < line_count; i += 2)
+        {
+          for(int j = 0; j < line_size; ++j)
+            {
+              visit(lines[size_t(i)], within[size_t(j)]);
+              if(i + 1 < line_count)
+                {
+                  visit(lines[size_t(i + 1)], within[size_t(j)]);
+                }
+            }
+        }
+    }
+  else
+    {
+      for(int i = 0; i < line_count; ++i)
+        {
+          for(int j = 0; j < line_size; ++j)
+            {
+              int position = (snake && (i % 2 == 1)) ? (line_size - 1 - j) : j;
+              visit(lines[size_t(i)], within[size_t(position)]);
+            }
+        }
+    }
+
+  return layers;
+}
+
+BreakthroughOrderedGame::BreakthroughOrderedGame(std::string order_in, int width_in, int height_in)
+  : BreakthroughBase(std::format("breakthrough-{:s}_{:d}x{:d}", order_in, width_in, height_in),
+		     width_in,
+		     height_in),
+    layers(parse_breakthrough_order(order_in, width_in, height_in)),
+    symmetric(true)
+{
+  const int size = width * height;
+  for(int row = 0; row < height; ++row)
+    {
+      for(int column = 0; column < width; ++column)
+        {
+          int rotated = calculate_layer(height - 1 - row, width - 1 - column);
+          if(rotated != size - 1 - calculate_layer(row, column))
+            {
+              symmetric = false;
+            }
+        }
+    }
+}
+
+shared_dfa_ptr BreakthroughOrderedGame::build_positions_reversed(shared_dfa_ptr positions_in) const
+{
+  if(!symmetric)
+    {
+      // the shortcut in the base class swaps layer k with the k-th
+      // layer from the end, which is only the rotated board for
+      // orders with that symmetry. doing without is always correct.
+      return shared_dfa_ptr(0);
+    }
+
+  return BreakthroughBase::build_positions_reversed(positions_in);
+}
+
+int BreakthroughOrderedGame::calculate_layer(int row, int column) const
+{
+  return layers[size_t(row * width + column)];
 }

@@ -2,7 +2,7 @@
 
 CXX=g++
 
-CXXFLAGS_SHARED=-Wall -Warith-conversion -Wconversion -Wextra -Werror -Wno-c++11-extensions --pedantic -std=c++20 -g
+CXXFLAGS_SHARED=-Wall -Warith-conversion -Wconversion -Wextra -Werror -Wno-c++11-extensions --pedantic -std=c++20 -g -O2
 LDFLAGS_SHARED=-L/usr/local/opt/openssl/lib -lcrypto
 SERIAL ?= 0
 
@@ -26,8 +26,12 @@ TARGETS=build_backward build_chess_database build_forward build_forward_backward
 
 all : $(TARGETS)
 
+# have the compiler note the headers each object depends on, so that
+# a change to a header rebuilds everything that includes it.
+CXXFLAGS += -MMD -MP
+
 clean :
-	$(RM) $(TARGETS) *.a *.o
+	$(RM) $(TARGETS) *.a *.o *.d
 
 depend :
 	makedepend -Y -f - -- $(CXXFLAGS) -- *.cpp > .depend 2> /dev/null
@@ -190,7 +194,7 @@ validate_terminal : validate_terminal.o test_utils.o validate_utils.o dfagames.a
 validate_wdl_tablebase_dense : validate_wdl_tablebase_dense.o DenseBreakthroughTable.o test_utils.o dfagames.a
 	$(CXX) -o $@ $^ $(LDFLAGS)
 
-dfagames.a : AcceptDFA.o AmazonsGame.o BetweenMasks.o BinaryDFA.o BinaryFunction.o BinaryRestartDFA.o Board.o BreakthroughGame.o ChangeDFA.o ChessGame.o CompactBitSet.o CountCharacterDFA.o CountDFA.o CountManager.o DFA.o DFAUtil.o DNFBuilder.o DedupedDFA.o DifferenceDFA.o DifferenceRestartDFA.o FixedDFA.o Flashsort.o FlexBitSet.o Game.o GameUtil.o IntersectionDFA.o InverseDFA.o MemoryMap.o MoveGraph.o MoveSet.o NormalNimGame.o NormalPlayGame.o OrderedBitSet.o OthelloGame.o Profile.o RejectDFA.o StringDFA.o TicTacToeGame.o UnionDFA.o UnionRestartDFA.o UnorderedBitSet.o VectorBitSet.o WDLTablebase.o utils.o
+dfagames.a : AcceptDFA.o AmazonsGame.o BetweenMasks.o BinaryDFA.o BinaryDFAMem.o BinaryFunction.o BinaryRestartDFA.o Board.o BreakthroughGame.o ChangeDFA.o ChessGame.o CompactBitSet.o CountCharacterDFA.o CountDFA.o CountManager.o DFA.o DFAUtil.o DNFBuilder.o DedupedDFA.o DifferenceDFA.o DifferenceRestartDFA.o FixedDFA.o Flashsort.o FlexBitSet.o Game.o GameUtil.o IntersectionDFA.o InverseDFA.o MemoryMap.o MoveGraph.o MoveSet.o NormalNimGame.o NormalPlayGame.o OrderedBitSet.o OthelloGame.o Profile.o RejectDFA.o StringDFA.o TicTacToeGame.o UnionDFA.o UnionRestartDFA.o UnorderedBitSet.o VectorBitSet.o WDLTablebase.o utils.o
 	$(AR) rcs $@ $^
 
 ############################################################
@@ -199,3 +203,18 @@ dfagames.a : AcceptDFA.o AmazonsGame.o BetweenMasks.o BinaryDFA.o BinaryFunction
 ifneq ($(wildcard .depend),)
 include .depend
 endif
+
+bench_binary : bench_binary.o test_utils.o dfagames.a
+	$(CXX) -o $@ $^ $(LDFLAGS)
+
+validate_sample : validate_sample.o test_utils.o dfagames.a
+	$(CXX) -o $@ $^ $(LDFLAGS)
+
+dfa_hash : dfa_hash.o dfagames.a
+	$(CXX) -o $@ $^ $(LDFLAGS)
+
+backward_step : backward_step.o test_utils.o dfagames.a
+	$(CXX) -o $@ $^ $(LDFLAGS)
+
+# include the compiler-written dependency files if they exist
+-include $(wildcard *.d)

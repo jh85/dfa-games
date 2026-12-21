@@ -91,6 +91,15 @@ class DFA
 
   mutable DFALinearBound *linear_bound = 0;
 
+  // what get_linear_bound() needs from each layer, noted while the
+  // layer is written when it is cheap to. negative until known.
+  mutable std::vector<int> layer_summaries;
+  void note_layer_summary(int, const dfa_state_t *, size_t) const;
+
+  std::string calculate_hash_tree() const;
+  size_t get_layers_bytes() const;
+  void sync_files() const;
+
  protected:
 
   DFA(const dfa_shape_t&);
@@ -100,7 +109,10 @@ class DFA
   dfa_state_t add_state_by_reference(int, const DFATransitionsReference&);
 
   void build_layer(int, size_t, std::function<void(dfa_state_t, dfa_state_t *)>);
+  dfa_state_t *build_layer_open(int, size_t);
+  void build_layer_write(int, size_t, const dfa_state_t *);
   void copy_layer(int, const DFA&);
+  void link_layer(int, const DFA&);
   virtual void set_initial_state(dfa_state_t);
 
  public:
@@ -117,6 +129,7 @@ class DFA
 
   std::string get_hash() const;
   dfa_state_t get_initial_state() const;
+  const dfa_state_t *get_layer_data(int) const;
   int get_layer_shape(int) const;
   size_t get_layer_size(int) const;
   const DFALinearBound& get_linear_bound() const;
@@ -133,6 +146,8 @@ class DFA
 
   static std::optional<std::string> parse_hash(std::string);
   bool ready() const;
+  static bool cache_limited();
+  static void release_name(std::string);
   void save(std::string) const;
   void save_by_hash() const;
   void set_name(std::string) const;

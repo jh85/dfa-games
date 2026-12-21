@@ -162,8 +162,11 @@ const MoveGraph& Game::get_move_graph_forward(int side_to_move) const
   return move_graphs_forward[side_to_move];
 }
 
-shared_dfa_ptr Game::get_moves_backward(int side_to_move, shared_dfa_ptr positions_in) const
+shared_dfa_ptr Game::get_moves_backward(int side_to_move, shared_dfa_ptr positions_in, shared_dfa_ptr restriction_in) const
 {
+  // positions that side_to_move can move from into positions_in. if
+  // a restriction is given, only those of them that are in it.
+
   Profile profile("get_moves_backward");
 
   assert(0 <= side_to_move);
@@ -173,7 +176,7 @@ shared_dfa_ptr Game::get_moves_backward(int side_to_move, shared_dfa_ptr positio
   build_move_graphs(side_to_move);
 
   std::string name_prefix = std::format("{:s},backward,side_to_move={:d}", name, side_to_move);
-  return move_graphs_backward[side_to_move].get_moves(name_prefix, positions_in);
+  return move_graphs_backward[side_to_move].get_moves(name_prefix, positions_in, restriction_in);
 }
 
 shared_dfa_ptr Game::get_moves_forward(int side_to_move, shared_dfa_ptr positions_in) const

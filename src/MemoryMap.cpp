@@ -273,6 +273,15 @@ const T *MemoryMap<T>::end() const
 template <class T>
 void MemoryMap<T>::ftruncate(int fildes)
 {
+  // nothing to do if the file has the right length already. this is
+  // not just a shortcut: XFS writes a file's pending data to disk and
+  // waits for it on every truncate, even one that changes nothing.
+  struct stat stat_buffer;
+  if((fstat(fildes, &stat_buffer) == 0) && (size_t(stat_buffer.st_size) == _length))
+    {
+      return;
+    }
+
   if(::ftruncate(fildes, _length))
     {
       perror("ftruncate");
