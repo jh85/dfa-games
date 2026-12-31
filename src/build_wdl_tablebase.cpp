@@ -127,6 +127,7 @@ int main(int argc, char **argv)
 
           manifest.reachable_hash[side] = reachable->get_hash();
           manifest.winning_hash[side] = winning->get_hash();
+          manifest.winning_hashes[side].push_back(winning->get_hash());
 
           std::cout << "side " << side << " reachable: "
                     << DFAUtil::quick_stats(reachable) << std::endl;

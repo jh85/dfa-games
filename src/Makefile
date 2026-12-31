@@ -218,3 +218,6 @@ backward_step : backward_step.o test_utils.o dfagames.a
 
 # include the compiler-written dependency files if they exist
 -include $(wildcard *.d)
+
+build_wdl_tablebase_split : build_wdl_tablebase_split.o test_utils.o dfagames.a
+	$(CXX) -o $@ $^ $(LDFLAGS)

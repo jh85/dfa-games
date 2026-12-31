@@ -174,6 +174,14 @@ int main(int argc, char **argv)
       shared_dfa_ptr winning_and_losing = DFAUtil::get_intersection(winning_by_ply[ply], losing_by_ply[ply]);
       assert(winning_and_losing->is_constant(false));
 #endif
+
+      // the plies below only look at this ply's results. letting go
+      // of the ones of the ply above closes their files, so that they
+      // can be moved to another disk while the solve goes on (a file
+      // that is deleted while still open keeps its space).
+      winning_by_ply[ply + 1] = nullptr;
+      losing_by_ply[ply + 1] = nullptr;
+      unknown_by_ply[ply + 1] = nullptr;
     }
 
   return 0;

@@ -146,18 +146,41 @@ int validate_tablebase(int argc, char **argv)
     }
 
   shared_dfa_ptr reachable[2];
-  shared_dfa_ptr winning[2];
+  // a v2 tablebase has the winning positions of a side in several
+  // disjoint parts; v1 has one
+  std::vector<shared_dfa_ptr> winning[2];
   for(int side = 0; side < 2; ++side)
     {
       reachable[side] = DFAUtil::load_by_hash(shape, manifest.reachable_hash[side]);
-      winning[side] = DFAUtil::load_by_hash(shape, manifest.winning_hash[side]);
-      if(!reachable[side] || !winning[side])
+      if(!reachable[side])
         {
           throw std::runtime_error("a DFA named in the manifest is missing from scratch/dfas_by_hash");
         }
-      std::cout << "side " << side << " reachable DFA has " << reachable[side]->states()
-                << " states, winning DFA has " << winning[side]->states() << " states" << std::endl;
+      std::cout << "side " << side << " reachable DFA has " << reachable[side]->states() << " states, winning DFA has";
+      for(const std::string& hash : manifest.winning_hashes[side])
+        {
+          shared_dfa_ptr part = DFAUtil::load_by_hash(shape, hash);
+          if(!part)
+            {
+              throw std::runtime_error("a DFA named in the manifest is missing from scratch/dfas_by_hash");
+            }
+          winning[side].push_back(part);
+          std::cout << ((winning[side].size() > 1) ? " + " : " ") << part->states();
+        }
+      std::cout << " states" << std::endl;
     }
+
+  auto is_winning = [&](int side, const DFAString& position)
+  {
+    for(const shared_dfa_ptr& part : winning[side])
+      {
+        if(part->contains(position))
+          {
+            return true;
+          }
+      }
+    return false;
+  };
 
   size_t total_errors = 0;
   for(int side = 0; side < 2; ++side)
@@ -168,9 +191,9 @@ int validate_tablebase(int argc, char **argv)
 
       {
         DFAString first = *(reachable[side]->cbegin());
-        (void) winning[side]->contains(first);
+        (void) is_winning(side, first);
         (void) reachable[other]->contains(first);
-        (void) winning[other]->contains(first);
+        (void) is_winning(other, first);
       }
 
       std::atomic<size_t> next_sample(0);
@@ -207,7 +230,7 @@ int validate_tablebase(int argc, char **argv)
               {
                 DFAString position(shape, sampler.sample(generator));
 
-                bool in_winning = winning[side]->contains(position);
+                bool in_winning = is_winning(side, position);
 
                 bool has_losing_move = false;
                 std::vector<DFAString> moves = game->validate_moves(side, position);
@@ -218,7 +241,7 @@ int validate_tablebase(int argc, char **argv)
                       {
                         report("a move leads to a position that is not reachable", position);
                       }
-                    if(!winning[other]->contains(move))
+                    if(!is_winning(other, move))
                       {
                         has_losing_move = true;
                       }
@@ -272,7 +295,7 @@ int main(int argc, char **argv)
   const bool tablebase_mode = (argc >= 2) && (std::string(argv[1]) == "--tablebase");
   if((argc < 4) || (tablebase_mode && (argc < 5)))
     {
-      std::cerr << "usage: validate_sample GAME_NAME FORWARD_PLY_MAX SAMPLES_PER_PLY [BACKWARD_PLY_MAX] [SEED] [THREADS]\n"
+      std::cerr << "usage: validate_sample GAME_NAME FORWARD_PLY_MAX SAMPLES_PER_PLY [BACKWARD_PLY_MAX] [SEED] [THREADS] [PLY_FIRST] [PLY_LAST]\n"
                 << "       validate_sample --tablebase GAME_NAME MANIFEST SAMPLES_PER_SIDE [SEED] [THREADS]\n";
       return 1;
     }
@@ -291,6 +314,15 @@ int main(int argc, char **argv)
       uint64_t seed = (argc >= 6) ? std::strtoull(argv[5], nullptr, 10) : 1;
       int threads = (argc >= 7) ? std::atoi(argv[6]) : int(std::thread::hardware_concurrency());
       threads = std::max(threads, 1);
+      // check only these plies, e.g. the ones a running solve has
+      // finished. a ply draws the same positions whatever the range.
+      const int ply_first = (argc >= 8) ? std::atoi(argv[7]) : 0;
+      const int ply_last = (argc >= 9) ? std::atoi(argv[8]) : forward_ply_max;
+      if((ply_first < 0) || (ply_last > forward_ply_max) || (ply_first > ply_last))
+        {
+          std::cerr << "validate_sample: PLY_FIRST and PLY_LAST must satisfy 0 <= PLY_FIRST <= PLY_LAST <= FORWARD_PLY_MAX" << std::endl;
+          return 1;
+        }
 
       Game *game = get_game(game_name);
       dfa_shape_t shape = game->get_shape();
@@ -323,7 +355,7 @@ int main(int argc, char **argv)
       size_t total_moves = 0;
       size_t total_errors = 0;
 
-      for(int ply = forward_ply_max; ply >= 0; --ply)
+      for(int ply = ply_last; ply >= ply_first; --ply)
         {
           const int side_to_move = ply % 2;
 

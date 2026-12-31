@@ -69,6 +69,72 @@ the stated side-to-move's perspective.
 Membership takes one transition per square: 30 transitions on 5x6/6x5 and 36
 on 6x6. It does not enumerate or decompress the represented positions.
 
+## Tablebases in parts (`compressed-dfa-wdl-v2`)
+
+A layer of a DFA holds at most 2^32 states, because states are numbered
+with 32 bits. The winning set of one side of 4x13 Breakthrough does not fit
+(its largest layers would have about 7e9 states), so a second manifest
+format stores the winning positions of each side as several DFAs:
+
+```
+format=compressed-dfa-wdl-v2
+game=breakthrough_4x13
+first_empty_ply=170
+backward_ply_max=0
+domain=reachable-from-standard-initial-position
+winning_split=top-row-side0-pieces
+side0_reachable_hash=...
+side0_winning_parts=3
+side0_winning_part0_name=x0
+side0_winning_part0_top_rows=----
+side0_winning_part0_hash=...
+side0_winning_part1_name=x1
+side0_winning_part1_top_rows=x---,-x--,--x-,---x
+side0_winning_part1_hash=...
+side0_winning_part2_name=x2plus
+side0_winning_part2_top_rows=xx--,x-x-,-xx-,xxx-,x--x,-x-x,xx-x,--xx,x-xx,-xxx,xxxx
+side0_winning_part2_hash=...
+side1_...
+```
+
+The positions are partitioned by the top row of the board (the first
+`width` squares), looking only at which of its squares hold a side-0 piece:
+in a `top_rows` pattern `x` stands for a square with a side-0 piece and `-`
+for any other square. Every pattern belongs to exactly one part, and a part
+DFA accepts only boards whose top row belongs to it. A reachable position
+is a win for the side to move exactly when the DFA of its own part accepts
+it. Restricting a set by a prefix of the board cannot make any layer
+bigger, and the parts together have only about 1.1 times the states of the
+single DFA.
+
+```bash
+./build_wdl_tablebase_split breakthrough_4x13 170 0 parts      # the parts and their top rows
+./build_wdl_tablebase_split breakthrough_4x13 170 0 split 0    # every winning ply of side 0, cut into the parts
+./build_wdl_tablebase_split breakthrough_4x13 170 0 union 0 x1 # one part = union of its pieces over the plies
+./build_wdl_tablebase_split breakthrough_4x13 170 0 manifest   # after all six unions
+./build_wdl_tablebase_split breakthrough_4x8 90 0 check        # where a v1 tablebase exists: same set, parts disjoint
+```
+
+`DFA_GAMES_TB_PARTS="name=pattern,pattern;name=rest"` chooses other parts.
+`query_wdl_tablebase` and `validate_sample --tablebase` read both formats.
+
+A reader of a part (or of any DFA of this size) has to keep the state
+number in an unsigned 32-bit or a 64-bit integer: layers of the 4x12 and
+4x13 tablebases have more than 2^31 states.
+
+## Checking a solve or a tablebase by sampling
+
+```bash
+./validate_sample breakthrough_4x13 169 200000 0 1 16 [PLY_FIRST PLY_LAST]
+./validate_sample --tablebase breakthrough_4x13 MANIFEST 5000000
+```
+
+draw uniformly distributed positions from the reachable set of every ply
+(or of each side to move of a tablebase) and check each one with a plain
+move generator: a position is a win exactly when some move leads to a
+position that is a loss for the opponent. `PLY_FIRST PLY_LAST` restrict the
+check to plies that a running solve has already finished.
+
 ## Cross-validation against the dense table
 
 The validator has an independent implementation of the dense table's ZDD rank

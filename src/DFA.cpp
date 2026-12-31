@@ -1143,7 +1143,10 @@ DFAIterator DFA::cend() const
 
 bool DFA::contains(const DFAString& string_in) const
 {
-  int current_state = initial_state;
+  // not int: layers of the 4x12 Breakthrough tablebase have more than
+  // 2^31 states, and a state index that went through an int came out
+  // sign-extended (assertion in get_transitions).
+  dfa_state_t current_state = initial_state;
   for(int layer = 0; layer < ndim; ++layer)
     {
       current_state = this->get_transitions(layer, current_state)[string_in[layer]];

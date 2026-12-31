@@ -2554,12 +2554,14 @@ bool BinaryDFA::build_quadratic_mem(const DFA& left_in, const DFA& right_in)
   if(phase_verbose())
     {
       size_t pair_total = 0;
+      size_t pair_max = 0;
       for(size_t pair_count : pair_counts)
         {
           pair_total += pair_count;
+          pair_max = std::max(pair_max, pair_count);
         }
 
-      std::cout << "build_quadratic_mem pairs=" << pair_total << " states=" << this->states()
+      std::cout << "build_quadratic_mem pairs=" << pair_total << " maxpairs=" << pair_max << " states=" << this->states()
                 << " wide=" << layers_wide << " spilled=" << layers_spilled;
       for(int phase = 0; phase < PHASE_COUNT; ++phase)
         {

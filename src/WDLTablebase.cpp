@@ -11,6 +11,7 @@ namespace
 {
 
 constexpr const char *format_name = "compressed-dfa-wdl-v1";
+constexpr const char *format_name_v2 = "compressed-dfa-wdl-v2";
 
 int parse_int(const std::map<std::string, std::string>& fields,
               const std::string& key)
@@ -79,10 +80,35 @@ WDLTablebaseManifest WDLTablebaseManifest::load(const std::string& path)
   output.domain = get_field(fields, "domain");
   output.reachable_hash[0] = get_field(fields, "side0_reachable_hash");
   output.reachable_hash[1] = get_field(fields, "side1_reachable_hash");
-  output.winning_hash[0] = get_field(fields, "side0_winning_hash");
-  output.winning_hash[1] = get_field(fields, "side1_winning_hash");
 
-  if(output.format != format_name)
+  if(output.format == format_name)
+    {
+      for(int side = 0; side < 2; ++side)
+        {
+          output.winning_hash[side] = get_field(fields, "side" + std::to_string(side) + "_winning_hash");
+          output.winning_hashes[side].push_back(output.winning_hash[side]);
+        }
+    }
+  else if(output.format == format_name_v2)
+    {
+      for(int side = 0; side < 2; ++side)
+        {
+          std::string side_prefix = "side" + std::to_string(side) + "_winning_";
+          int parts = parse_int(fields, side_prefix + "parts");
+          if(parts <= 0)
+            {
+              throw std::runtime_error("invalid number of winning parts in tablebase manifest");
+            }
+          for(int part = 0; part < parts; ++part)
+            {
+              std::string part_prefix = side_prefix + "part" + std::to_string(part) + "_";
+              output.winning_hashes[side].push_back(get_field(fields, part_prefix + "hash"));
+              output.winning_part_names[side].push_back(get_field(fields, part_prefix + "name"));
+              output.winning_part_top_rows[side].push_back(get_field(fields, part_prefix + "top_rows"));
+            }
+        }
+    }
+  else
     {
       throw std::runtime_error("unsupported tablebase format: " + output.format);
     }
@@ -114,10 +140,40 @@ void WDLTablebaseManifest::save(const std::string& path) const
     output << "first_empty_ply=" << first_empty_ply << "\n";
     output << "backward_ply_max=" << backward_ply_max << "\n";
     output << "domain=" << domain << "\n";
-    output << "side0_reachable_hash=" << reachable_hash[0] << "\n";
-    output << "side0_winning_hash=" << winning_hash[0] << "\n";
-    output << "side1_reachable_hash=" << reachable_hash[1] << "\n";
-    output << "side1_winning_hash=" << winning_hash[1] << "\n";
+    if(format == format_name)
+      {
+        output << "side0_reachable_hash=" << reachable_hash[0] << "\n";
+        output << "side0_winning_hash=" << winning_hash[0] << "\n";
+        output << "side1_reachable_hash=" << reachable_hash[1] << "\n";
+        output << "side1_winning_hash=" << winning_hash[1] << "\n";
+      }
+    else if(format == format_name_v2)
+      {
+        output << "winning_split=top-row-side0-pieces\n";
+        for(int side = 0; side < 2; ++side)
+          {
+            std::string side_prefix = "side" + std::to_string(side) + "_";
+            if(winning_hashes[side].empty() ||
+               (winning_part_names[side].size() != winning_hashes[side].size()) ||
+               (winning_part_top_rows[side].size() != winning_hashes[side].size()))
+              {
+                throw std::runtime_error("tablebase manifest has incomplete winning parts");
+              }
+            output << side_prefix << "reachable_hash=" << reachable_hash[side] << "\n";
+            output << side_prefix << "winning_parts=" << winning_hashes[side].size() << "\n";
+            for(size_t part = 0; part < winning_hashes[side].size(); ++part)
+              {
+                std::string part_prefix = side_prefix + "winning_part" + std::to_string(part) + "_";
+                output << part_prefix << "name=" << winning_part_names[side][part] << "\n";
+                output << part_prefix << "top_rows=" << winning_part_top_rows[side][part] << "\n";
+                output << part_prefix << "hash=" << winning_hashes[side][part] << "\n";
+              }
+          }
+      }
+    else
+      {
+        throw std::runtime_error("unsupported tablebase format: " + format);
+      }
     output.flush();
     if(!output)
       {
@@ -145,10 +201,18 @@ WDLTablebase::WDLTablebase(const Game& game, const std::string& manifest_path)
   for(int side = 0; side < 2; ++side)
     {
       reachable[side] = game.load_by_hash(manifest.reachable_hash[side]);
-      winning[side] = game.load_by_hash(manifest.winning_hash[side]);
-      if(!reachable[side] || !winning[side])
+      if(!reachable[side])
         {
           throw std::runtime_error("tablebase DFA hash is missing from scratch/dfas_by_hash");
+        }
+      for(const std::string& hash : manifest.winning_hashes[side])
+        {
+          shared_dfa_ptr part = game.load_by_hash(hash);
+          if(!part)
+            {
+              throw std::runtime_error("tablebase DFA hash is missing from scratch/dfas_by_hash");
+            }
+          winning[side].push_back(part);
         }
     }
 }
@@ -168,7 +232,16 @@ WDLValue WDLTablebase::query(const DFAString& position, int side_to_move) const
     {
       return WDLValue::unreachable;
     }
-  return winning[side_to_move]->contains(position) ? WDLValue::win : WDLValue::loss;
+  // the parts of a v2 tablebase are disjoint: winning means that one
+  // of them has the position
+  for(const shared_dfa_ptr& part : winning[side_to_move])
+    {
+      if(part->contains(position))
+        {
+          return WDLValue::win;
+        }
+    }
+  return WDLValue::loss;
 }
 
 std::string wdl_tablebase_prefix(int first_empty_ply, int backward_ply_max)
@@ -186,6 +259,23 @@ std::string wdl_tablebase_manifest_path(const std::string& game,
 {
   return "scratch/" + game + "/" +
          wdl_tablebase_prefix(first_empty_ply, backward_ply_max) + ".manifest";
+}
+
+std::string wdl_tablebase_v2_prefix(int first_empty_ply, int backward_ply_max)
+{
+  char output[128];
+  std::snprintf(output, sizeof output,
+                "wdl-tablebase-v2,first_empty_ply=%03d,backward_ply_max=%03d",
+                first_empty_ply, backward_ply_max);
+  return output;
+}
+
+std::string wdl_tablebase_v2_manifest_path(const std::string& game,
+                                           int first_empty_ply,
+                                           int backward_ply_max)
+{
+  return "scratch/" + game + "/" +
+         wdl_tablebase_v2_prefix(first_empty_ply, backward_ply_max) + ".manifest";
 }
 
 std::string wdl_value_string(WDLValue value)

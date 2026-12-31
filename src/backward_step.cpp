@@ -17,6 +17,18 @@
 // does, and reports the result with its content hash. That makes it
 // possible to repeat the hardest step of a long solve by itself, to
 // time it or to check an engine against the hashes of the first run.
+//
+// usage: backward_step GAME --tablebase SIDE REACHABLE_HASH OTHER_REACHABLE_HASH OTHER_WINNING_HASH
+//
+// The same step on whole tablebase sets instead of the sets of one
+// ply: from the positions reachable with SIDE to move, those reachable
+// with the other side to move and the ones of them that the other
+// side wins, it builds the positions that SIDE wins. A tablebase is
+// closed under this step, so the result has to be the tablebase's
+// winning set of SIDE, whose content hash is known. The DFAs involved
+// are several times bigger than the ones of any single ply, which
+// makes this a test of the engine at the size of the next bigger
+// board.
 
 #include <chrono>
 #include <cstdlib>
@@ -28,10 +40,12 @@
 #include "DFAUtil.h"
 #include "test_utils.h"
 
+static bool name_for_tablebase = false;
+
 static std::string get_name(int ply, std::string result)
 {
   std::ostringstream output;
-  output << "backward_step";
+  output << (name_for_tablebase ? "tablebase_step" : "backward_step");
   output << ",ply=" << std::setfill('0') << std::setw(3) << ply;
   output << "," << result;
 
@@ -45,9 +59,11 @@ static double seconds_since(std::chrono::steady_clock::time_point start)
 
 int main(int argc, char **argv)
 {
-  if(argc != 4)
+  const bool tablebase_mode = (argc == 7) && (std::string(argv[2]) == "--tablebase");
+  if((argc != 4) && !tablebase_mode)
     {
-      std::cerr << "usage: backward_step GAME PLY NEXT_WINNING_HASH" << std::endl;
+      std::cerr << "usage: backward_step GAME PLY NEXT_WINNING_HASH\n"
+                << "       backward_step GAME --tablebase SIDE REACHABLE_HASH OTHER_REACHABLE_HASH OTHER_WINNING_HASH" << std::endl;
       return 1;
     }
 
@@ -56,13 +72,26 @@ int main(int argc, char **argv)
       std::string game_name(argv[1]);
       Game *game = get_game(game_name);
 
-      const int ply = std::atoi(argv[2]);
-      const std::string next_winning_hash(argv[3]);
+      // in tablebase mode the "ply" only stands for the side to move
+      // and labels the output
+      const int ply = tablebase_mode ? std::atoi(argv[3]) : std::atoi(argv[2]);
+      const std::string next_winning_hash(tablebase_mode ? argv[6] : argv[3]);
+      if(tablebase_mode && (ply != 0) && (ply != 1))
+        {
+          std::cerr << "backward_step: SIDE must be 0 or 1" << std::endl;
+          return 1;
+        }
 
       const int side_to_move = ply % 2;
+      name_for_tablebase = tablebase_mode;
 
-      shared_dfa_ptr positions = game->get_positions_forward(ply);
-      shared_dfa_ptr next_positions = game->get_positions_forward(ply + 1);
+      shared_dfa_ptr positions = tablebase_mode ? game->load_by_hash(argv[4]) : game->get_positions_forward(ply);
+      shared_dfa_ptr next_positions = tablebase_mode ? game->load_by_hash(argv[5]) : game->get_positions_forward(ply + 1);
+      if(!positions || !next_positions)
+        {
+          std::cerr << "backward_step: no DFA named " << argv[4] << " or " << argv[5] << std::endl;
+          return 1;
+        }
       if(positions->is_constant(false) || next_positions->is_constant(false))
         {
           std::cerr << "backward_step: no positions at ply " << ply << " or at the ply after it" << std::endl;
